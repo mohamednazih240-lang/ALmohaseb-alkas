@@ -1816,6 +1816,8 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
       }
     }
 
+    const invProdAgg = new Map<string, { prod: Product; qtyChange: number; absQty: number; costValue: number; normProdName: string }>();
+
     inv.items.forEach(item => {
       if (!item || !item.productName) return;
       const normItemName = normalizeArabicText(item.productName);
@@ -1837,16 +1839,35 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
       item.productId = prod.id;
       item.productCode = prod.code;
 
-      const deterministicSmId = getDeterministicStockMovementId(inv.id, prod.id);
-      const qty = Number(item.qty) || 0;
+      const qty = Math.abs(Number(item.qty) || 0);
       const unitCost = Number(item.costPrice || item.unitPrice || (item as any).price) || 0;
-      const qtyChange = (isPurchase || isSaleReturn) ? Math.abs(qty) : -Math.abs(qty);
-      const movementType = isPurchase ? 'purchase' : (isSale ? 'sale' : (isSaleReturn ? 'sale_return' : 'purchase_return'));
+      const qtyChange = (isPurchase || isSaleReturn) ? qty : -qty;
+
+      const prevAgg = invProdAgg.get(prod.id);
+      if (prevAgg) {
+        prevAgg.qtyChange = Number((prevAgg.qtyChange + qtyChange).toFixed(4));
+        prevAgg.absQty = Number((prevAgg.absQty + qty).toFixed(4));
+        prevAgg.costValue = Number((prevAgg.costValue + qty * unitCost).toFixed(4));
+      } else {
+        invProdAgg.set(prod.id, {
+          prod,
+          qtyChange: Number(qtyChange.toFixed(4)),
+          absQty: Number(qty.toFixed(4)),
+          costValue: Number((qty * unitCost).toFixed(4)),
+          normProdName: normalizeArabicText(prod.name)
+        });
+      }
+    });
+
+    const movementType = isPurchase ? 'purchase' : (isSale ? 'sale' : (isSaleReturn ? 'sale_return' : 'purchase_return'));
+    invProdAgg.forEach(({ prod, qtyChange, absQty, costValue, normProdName }) => {
+      const deterministicSmId = getDeterministicStockMovementId(inv.id, prod.id);
+      const avgUnitCost = absQty > 0 ? Number((costValue / absQty).toFixed(4)) : 0;
 
       // تحديث الحركة المخزنية الموجودة فقط (بدون إنشاء أي حركة محذوفة أو غير مسجلة)
       const existingSmIdx = db.stockMovements.findIndex(sm =>
         sm.id === deterministicSmId ||
-        (sm.sourceId === inv.id && (sm.productId === prod.id || normalizeArabicText(sm.productName) === normItemName))
+        (sm.sourceId === inv.id && (sm.productId === prod.id || normalizeArabicText(sm.productName) === normProdName))
       );
 
       if (existingSmIdx !== -1) {
@@ -1855,7 +1876,7 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
         sm.productId = prod.id;
         sm.productName = prod.name;
         sm.qtyChange = qtyChange;
-        sm.unitCost = unitCost;
+        sm.unitCost = avgUnitCost;
         sm.type = movementType;
         sm.branchId = targetBranch;
         sm.branchName = branchName;

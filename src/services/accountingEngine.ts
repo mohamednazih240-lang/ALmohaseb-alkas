@@ -387,6 +387,7 @@ export function postInvoiceTransaction(
 
   // 2. Validate & process stock movements + catalog updates
   const wh = updated.warehouses.find(w => w.id === warehouseId) || updated.warehouses[0];
+  const processedSmByProdId = new Map<string, StockMovement>();
   for (const item of workingInvoice.items || []) {
     const matchRes = matchProductStrictly(updated, {
       id: item.productId,
@@ -487,28 +488,44 @@ export function postInvoiceTransaction(
 
       // Deterministic Stock Movement (normalized ID without warehouse suffix to prevent duplicates)
       const deterministicSmId = getDeterministicStockMovementId(invoiceId, prod.id);
-      const smPayload: StockMovement = {
-        id: deterministicSmId,
-        date: workingInvoice.date,
-        productId: prod.id,
-        productName: prod.name,
-        warehouseId,
-        warehouseName: wh ? wh.name : 'المخزن الرئيسي',
-        qtyChange,
-        balanceAfter: newQty,
-        unitCost: isSale ? (item.hasVerifiedCost ? item.costPrice : 0) : (item.costPrice || item.unitPrice),
-        type: (isSale ? 'sale' : isPurchase ? 'purchase' : isSaleReturn ? 'sale_return' : 'purchase_return') as any,
-        refNumber: workingInvoice.number,
-        sourceId: invoiceId,
-        branchId,
-        branchName: workingInvoice.branchName || 'الفرع الرئيسي'
-      };
+      const lineUnitCost = isSale ? (item.hasVerifiedCost ? item.costPrice : 0) : (item.costPrice || item.unitPrice);
+      const prevSm = processedSmByProdId.get(prod.id);
 
-      const existingSmIdx = updated.stockMovements.findIndex(sm => sm.id === deterministicSmId);
-      if (existingSmIdx > -1) {
-        updated.stockMovements[existingSmIdx] = smPayload;
+      if (prevSm) {
+        const prevAbsQty = Math.abs(Number(prevSm.qtyChange) || 0);
+        const currAbsQty = Math.abs(Number(qtyChange) || 0);
+        const combinedQtyChange = roundQty((Number(prevSm.qtyChange) || 0) + qtyChange);
+        const combinedAbsQty = prevAbsQty + currAbsQty;
+        prevSm.qtyChange = combinedQtyChange;
+        prevSm.balanceAfter = newQty;
+        if (combinedAbsQty > 0) {
+          prevSm.unitCost = Number((((prevAbsQty * (Number(prevSm.unitCost) || 0)) + (currAbsQty * (Number(lineUnitCost) || 0))) / combinedAbsQty).toFixed(4));
+        }
       } else {
-        updated.stockMovements.unshift(smPayload);
+        const smPayload: StockMovement = {
+          id: deterministicSmId,
+          date: workingInvoice.date,
+          productId: prod.id,
+          productName: prod.name,
+          warehouseId,
+          warehouseName: wh ? wh.name : 'المخزن الرئيسي',
+          qtyChange,
+          balanceAfter: newQty,
+          unitCost: lineUnitCost,
+          type: (isSale ? 'sale' : isPurchase ? 'purchase' : isSaleReturn ? 'sale_return' : 'purchase_return') as any,
+          refNumber: workingInvoice.number,
+          sourceId: invoiceId,
+          branchId,
+          branchName: workingInvoice.branchName || 'الفرع الرئيسي'
+        };
+
+        const existingSmIdx = updated.stockMovements.findIndex(sm => sm.id === deterministicSmId);
+        if (existingSmIdx > -1) {
+          updated.stockMovements[existingSmIdx] = smPayload;
+        } else {
+          updated.stockMovements.unshift(smPayload);
+        }
+        processedSmByProdId.set(prod.id, smPayload);
       }
     }
   }

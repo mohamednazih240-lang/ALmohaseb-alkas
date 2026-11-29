@@ -1110,6 +1110,26 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     }
   };
 
+  const normalizeLineSpec = (s?: string) => (s || '').trim().replace(/\s+/g, ' ');
+
+  const canMergeInvoiceLine = (
+    existing: InvoiceItem,
+    productId: string | undefined,
+    productName: string,
+    unitPrice: number,
+    spec?: string
+  ): boolean => {
+    const sameProd =
+      (productId && existing.productId === productId) ||
+      existing.productName.trim().toLowerCase() === productName.trim().toLowerCase();
+    if (!sameProd) return false;
+    if (normalizeLineSpec(existing.spec) !== normalizeLineSpec(spec)) return false;
+    if (Math.abs(roundMoney(Number(existing.unitPrice) || 0) - roundMoney(Number(unitPrice) || 0)) >= 0.001) {
+      return false;
+    }
+    return true;
+  };
+
   const saveRapidItemToInvoice = () => {
     runWithLock(async () => {
       const name = rapidItemName.trim();
@@ -1227,15 +1247,17 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         setShowRapidItemModal(false);
         setRapidEditingIndex(null);
       } else {
+        const mergeTarget = invoiceItems.find(it =>
+          canMergeInvoiceLine(it, matched?.id, matched!.name, price, rapidItemDesc)
+        );
         setInvoiceItems(prev => {
-          const existingIdx = prev.findIndex(
-            it => (matched && it.productId === matched.id) ||
-                  it.productName.trim().toLowerCase() === matched!.name.trim().toLowerCase()
+          const existingIdx = prev.findIndex(it =>
+            canMergeInvoiceLine(it, matched?.id, matched!.name, price, rapidItemDesc)
           );
           if (existingIdx > -1) {
             const copy = [...prev];
             const newQty = roundQty(copy[existingIdx].qty + qty);
-            const finalPrice = price > 0 ? price : copy[existingIdx].unitPrice;
+            const finalPrice = copy[existingIdx].unitPrice;
             const mergedDiscount = roundMoney((copy[existingIdx].discount || 0) + discount);
             const mergedTax = roundMoney((copy[existingIdx].taxRate || 0) + tax);
             copy[existingIdx] = {
@@ -1244,14 +1266,8 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
               unitPrice: finalPrice,
               discount: mergedDiscount,
               taxRate: mergedTax,
-              spec: rapidItemDesc.trim() || copy[existingIdx].spec,
               total: roundMoney(Math.max(0, roundMoney(newQty * finalPrice) - mergedDiscount + mergedTax))
             };
-            showToast(
-              isNegativeSale
-                ? `✓ تم زيادة "${name}" إلى (${newQty}) — بيع بالسالب (${projectedRemaining}) لحين شرائه`
-                : `✓ تم زيادة كمية "${name}" إلى (${newQty}) بدلاً من تكرار الصنف`
-            );
             return copy;
           }
           return [...prev, itemObj];
@@ -1265,11 +1281,20 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         setRapidItemTax('');
         setRapidItemTotal('');
         rapidNameRef.current?.focus();
-        showToast(
-          isNegativeSale
-            ? `✓ تمت إضافة "${name}" — الرصيد المتبقي (${projectedRemaining}) بالسالب لحين شرائه`
-            : `✓ تمت إضافة الصنف "${name}" للفاتورة`
-        );
+        if (mergeTarget) {
+          const mergedQty = roundQty(mergeTarget.qty + qty);
+          showToast(
+            isNegativeSale
+              ? `✓ تم زيادة "${name}" إلى (${mergedQty}) — بيع بالسالب (${projectedRemaining}) لحين شرائه`
+              : `✓ تم زيادة كمية "${name}" إلى (${mergedQty}) بدلاً من تكرار الصنف`
+          );
+        } else {
+          showToast(
+            isNegativeSale
+              ? `✓ تمت إضافة "${name}" — الرصيد المتبقي (${projectedRemaining}) بالسالب لحين شرائه`
+              : `✓ تمت إضافة الصنف "${name}" كبند مستقل للفاتورة`
+          );
+        }
       }
     });
   };
@@ -1360,14 +1385,16 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     const willBeNegative = (mode === 'sale' || mode === 'wholesale') && (liveStock - 1) < 0;
 
     setInvoiceItems(prev => {
-      const existingIdx = prev.findIndex(it => it.productId === prod.id && (!it.spec || it.spec === ''));
+      const existingIdx = prev.findIndex(it =>
+        canMergeInvoiceLine(it, prod.id, prod.name, activePrice, '')
+      );
       if (existingIdx > -1) {
         const copy = [...prev];
-        const newQty = copy[existingIdx].qty + 1;
+        const newQty = roundQty(copy[existingIdx].qty + 1);
         copy[existingIdx] = {
           ...copy[existingIdx],
           qty: newQty,
-          total: newQty * copy[existingIdx].unitPrice
+          total: roundMoney(Math.max(0, newQty * copy[existingIdx].unitPrice - (copy[existingIdx].discount || 0) + (copy[existingIdx].taxRate || 0)))
         };
         return copy;
       } else {
@@ -1451,14 +1478,13 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     const isNegativeSale = (mode === 'sale' || mode === 'wholesale') && (liveStock - qty) < 0;
 
     setInvoiceItems(prev => {
-      const existingIdx = prev.findIndex(
-        it => it.productId === selectedCardProduct.id ||
-              it.productName.trim().toLowerCase() === selectedCardProduct.name.trim().toLowerCase()
+      const existingIdx = prev.findIndex(it =>
+        canMergeInvoiceLine(it, selectedCardProduct.id, selectedCardProduct.name, unitPrice, itemCardSpec)
       );
       if (existingIdx > -1) {
         const copy = [...prev];
-        const newQty = copy[existingIdx].qty + qty;
-        const effectivePrice = unitPrice > 0 ? unitPrice : copy[existingIdx].unitPrice;
+        const newQty = roundQty(copy[existingIdx].qty + qty);
+        const effectivePrice = copy[existingIdx].unitPrice;
         const mergedDiscount = roundMoney((copy[existingIdx].discount || 0) + itemDiscount);
         const mergedTax = roundMoney((copy[existingIdx].taxRate || 0) + itemTax);
         copy[existingIdx] = {
@@ -1467,7 +1493,6 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
           unitPrice: effectivePrice,
           discount: mergedDiscount,
           taxRate: mergedTax,
-          spec: itemCardSpec.trim() || copy[existingIdx].spec,
           total: roundMoney(Math.max(0, roundMoney(newQty * effectivePrice) - mergedDiscount + mergedTax))
         };
         showToast(
@@ -1607,17 +1632,16 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     };
 
     setInvoiceItems(prev => {
-      const existingIdx = prev.findIndex(
-        it => it.productId === newProd.id ||
-              it.productName.trim().toLowerCase() === newProd.name.trim().toLowerCase()
+      const existingIdx = prev.findIndex(it =>
+        canMergeInvoiceLine(it, newProd.id, newProd.name, price, newItem.spec)
       );
       if (existingIdx > -1) {
         const copy = [...prev];
-        const newQty = copy[existingIdx].qty + qty;
+        const newQty = roundQty(copy[existingIdx].qty + qty);
         copy[existingIdx] = {
           ...copy[existingIdx],
           qty: newQty,
-          total: (newQty * copy[existingIdx].unitPrice) - (copy[existingIdx].discount || 0)
+          total: roundMoney(Math.max(0, (newQty * copy[existingIdx].unitPrice) - (copy[existingIdx].discount || 0) + (copy[existingIdx].taxRate || 0)))
         };
         showToast(`✓ تم زيادة كمية "${newProd.name}" إلى (${newQty}) بدلاً من تكرار الصنف`);
         return copy;
@@ -2454,6 +2478,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     const wh = updated.warehouses.find(w => w.id === whId);
     const fifoLedgerBeforeInv = isSale ? buildProductFifoLedger(updated, invoiceBranchId, invId) : null;
     const activeChildIds = new Set<string>();
+    const processedSmByProdId = new Map<string, StockMovement>();
 
     savedInvoice.items.forEach(item => {
       const matchRes = matchProductStrictly(updated, {
@@ -2537,36 +2562,56 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         const deterministicSmId = getDeterministicStockMovementId(invId, prod.id);
         activeChildIds.add(deterministicSmId);
         const normProdName = normalizeArabicText(prod.name);
+        const lineUnitCost = (mode === 'sale' || mode === 'wholesale')
+          ? (item.hasVerifiedCost ? (item.costPrice || 0) : 0)
+          : (item.costPrice || item.unitPrice);
 
-        const movementPayload = {
-          id: deterministicSmId,
-          date: savedInvoice.date,
-          productId: prod.id,
-          productName: prod.name,
-          warehouseId: whId,
-          warehouseName: wh ? wh.name : 'المخزن الرئيسي',
-          qtyChange,
-          balanceAfter: 0,
-          unitCost: (mode === 'sale' || mode === 'wholesale') ? (item.hasVerifiedCost ? (item.costPrice || 0) : 0) : (item.costPrice || item.unitPrice),
-          type: (mode === 'sale' || mode === 'wholesale' ? 'sale' :
-                 mode === 'purchase' ? 'purchase' :
-                 mode === 'sale_return' ? 'sale_return' : 'purchase_return') as any,
-          refNumber: savedInvoice.number,
-          sourceId: invId,
-          branchId: invoiceBranchId,
-          branchName: invoiceBranch.name,
-          updatedAt: nowIso
-        };
+        const prevInvoiceSm = processedSmByProdId.get(prod.id);
+        let activeMovementRef: StockMovement;
 
-        const existingSmIdx = updated.stockMovements.findIndex(sm =>
-          sm.id === deterministicSmId ||
-          (sm.sourceId === invId && (sm.productId === prod.id || normalizeArabicText(sm.productName) === normProdName))
-        );
-
-        if (existingSmIdx > -1) {
-          updated.stockMovements[existingSmIdx] = movementPayload;
+        if (prevInvoiceSm) {
+          const prevAbsQty = Math.abs(Number(prevInvoiceSm.qtyChange) || 0);
+          const currAbsQty = Math.abs(Number(qtyChange) || 0);
+          const combinedQtyChange = roundQty((Number(prevInvoiceSm.qtyChange) || 0) + qtyChange);
+          const combinedAbsQty = prevAbsQty + currAbsQty;
+          prevInvoiceSm.qtyChange = combinedQtyChange;
+          if (combinedAbsQty > 0) {
+            prevInvoiceSm.unitCost = Number((((prevAbsQty * (Number(prevInvoiceSm.unitCost) || 0)) + (currAbsQty * (Number(lineUnitCost) || 0))) / combinedAbsQty).toFixed(4));
+          }
+          activeMovementRef = prevInvoiceSm;
         } else {
-          updated.stockMovements.unshift(movementPayload);
+          const movementPayload: StockMovement = {
+            id: deterministicSmId,
+            date: savedInvoice.date,
+            productId: prod.id,
+            productName: prod.name,
+            warehouseId: whId,
+            warehouseName: wh ? wh.name : 'المخزن الرئيسي',
+            qtyChange,
+            balanceAfter: 0,
+            unitCost: lineUnitCost,
+            type: (mode === 'sale' || mode === 'wholesale' ? 'sale' :
+                   mode === 'purchase' ? 'purchase' :
+                   mode === 'sale_return' ? 'sale_return' : 'purchase_return') as any,
+            refNumber: savedInvoice.number,
+            sourceId: invId,
+            branchId: invoiceBranchId,
+            branchName: invoiceBranch.name,
+            updatedAt: nowIso
+          };
+
+          const existingSmIdx = updated.stockMovements.findIndex(sm =>
+            sm.id === deterministicSmId ||
+            (sm.sourceId === invId && (sm.productId === prod.id || normalizeArabicText(sm.productName) === normProdName))
+          );
+
+          if (existingSmIdx > -1) {
+            updated.stockMovements[existingSmIdx] = movementPayload;
+          } else {
+            updated.stockMovements.unshift(movementPayload);
+          }
+          processedSmByProdId.set(prod.id, movementPayload);
+          activeMovementRef = movementPayload;
         }
 
         // Recalculate product stock balance from deduplicated movements
@@ -2585,7 +2630,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
           }
         }
         const accurateQty = Number(prodMovements.reduce((sum, sm) => sum + (Number(sm.qtyChange) || 0), 0).toFixed(4));
-        movementPayload.balanceAfter = accurateQty;
+        activeMovementRef.balanceAfter = accurateQty;
 
         // Purchase posts update buyPrice (catalog default).
         // Sale posts update qty AND persist the latest sold selling price (retail or wholesale) on the sold item.
