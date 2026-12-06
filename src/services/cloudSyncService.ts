@@ -238,6 +238,8 @@ const rawCloudMetaByCompany = new Map<
     rawVouchersCount: number;
     rawTreasuryCount: number;
     rawJournalsCount: number;
+    rawStockMovementsCount: number;
+    rawProductsCount: number;
     rawFinSig: string;
     rawSeqVersion: number;
     rawRahmaSettled: boolean;
@@ -269,7 +271,15 @@ function computeFinancialSyncSignature(db: AccountingDB): string {
     .map(i => `${i.id}:${i.number || ''}:${i.date || ''}:${i.paymentMethod || ''}:${i.createdAt || ''}:${(i.auditLog || []).length}`)
     .sort()
     .join('|');
-  return quickHash(`${vSig}#${tSig}#${jSig}#${rSig}#${cSig}#${iSig}`);
+  const smSig = [...(db.stockMovements || [])]
+    .map(sm => `${sm.id}:${sm.sourceId || ''}:${sm.productId}:${Math.round((Number(sm.qtyChange) || 0) * 10000)}:${sm.type}`)
+    .sort()
+    .join('|');
+  const pSig = [...(db.products || [])]
+    .map(p => `${p.id}:${Math.round((Number(p.currentQty) || 0) * 10000)}`)
+    .sort()
+    .join('|');
+  return quickHash(`${vSig}#${tSig}#${jSig}#${rSig}#${cSig}#${iSig}#${smSig}#${pSig}`);
 }
 
 export function doesCloudNeedCleanupSync(companyCode: string | undefined, currentDb: AccountingDB): boolean {
@@ -281,6 +291,8 @@ export function doesCloudNeedCleanupSync(companyCode: string | undefined, curren
   if ((currentDb.vouchers?.length || 0) !== meta.rawVouchersCount) return true;
   if ((currentDb.treasury?.length || 0) !== meta.rawTreasuryCount) return true;
   if ((currentDb.journals?.length || 0) !== meta.rawJournalsCount) return true;
+  if ((currentDb.stockMovements?.length || 0) !== meta.rawStockMovementsCount) return true;
+  if ((currentDb.products?.length || 0) !== meta.rawProductsCount) return true;
   if (computeFinancialSyncSignature(currentDb) !== meta.rawFinSig) return true;
   for (const id of currentDb.deletedRecordIds || []) {
     if (id && !meta.rawDeletedIds.has(id)) return true;
@@ -448,7 +460,7 @@ async function reassembleFromManifestDoc(docVal: any, fallbackCode: string): Pro
         return { ok: false, items: [] };
       }
       if (!snap.exists()) {
-        return { ok: true, items: [], rawJson: '[]' };
+        return { ok: false, items: [] };
       }
       const d = snap.data();
       if (typeof d?.itemsJson === 'string') {
@@ -627,6 +639,7 @@ export async function pushDatabaseToCloud(db: AccountingDB, immediate: boolean =
                                    (!tCleanDb.users || tCleanDb.users.length <= 1);
 
       let prevCloudShardCounts: Record<string, number> = lastKnownShardCountsByCompany.get(tCleanCode) || {};
+      let cloudManifestVerified = false;
       try {
         const compDocRef = doc(firestore, SYNC_DOC_PATH, `company_${tCleanCode}`);
         const checkSnap = await withTimeout(getDoc(compDocRef), 6000);
@@ -660,10 +673,27 @@ export async function pushDatabaseToCloud(db: AccountingDB, immediate: boolean =
           if (remoteTs > knownTs && isOtherDeviceWrite) {
             const remoteCloud = await reassembleFromManifestDoc(val, tCleanCode);
             if (remoteCloud && Array.isArray(remoteCloud.products) && remoteCloud.settings) {
+              cloudManifestVerified = true;
               const mergedBeforePush = mergeDatabasesSafely(tCleanDb, remoteCloud, tCleanDb.currentUser);
               const postMergeDeleted = getAllDeletedRecordIds(mergedBeforePush);
               saveLocalDeletedRecordIds(tCleanCode, postMergeDeleted);
               tCleanDb = purgeDeletedRecordsFromDb(mergedBeforePush, postMergeDeleted);
+              if (localBroadcastChannel) {
+                try {
+                  if ((tCleanDb.invoices?.length || 0) <= 2000) {
+                    localBroadcastChannel.postMessage({
+                      type: 'LOCAL_INSTANT_SYNC',
+                      deviceId: currentDevId,
+                      updatedBy: tCleanDb.currentUser?.name || 'مستخدم آخر',
+                      companyCode: tCleanCode,
+                      actionDesc: tActionLabel,
+                      data: JSON.stringify(tCleanDb)
+                    });
+                  }
+                } catch {
+                  // ignore if oversized
+                }
+              }
               mergedBeforePushListeners.forEach(fn => {
                 try {
                   fn(tCleanDb, tCleanCode);
@@ -672,10 +702,23 @@ export async function pushDatabaseToCloud(db: AccountingDB, immediate: boolean =
                 }
               });
             }
+          } else {
+            cloudManifestVerified = true;
           }
+        } else if (checkSnap && !checkSnap.exists()) {
+          cloudManifestVerified = true;
         }
       } catch (checkErr) {
         console.warn('Safeguard & merge-before-push check note:', checkErr);
+      }
+
+      if (!cloudManifestVerified) {
+        const companyShardPrefix = `${tCleanCode}::`;
+        for (const cachedKey of Array.from(uploadedShardHashCache.keys())) {
+          if (cachedKey.startsWith(companyShardPrefix)) {
+            uploadedShardHashCache.delete(cachedKey);
+          }
+        }
       }
 
       const now = Date.now();
@@ -1003,6 +1046,8 @@ export async function fetchDatabaseFromCloud(companyCode?: string): Promise<Acco
       rawVouchersCount: (unified.vouchers || []).length,
       rawTreasuryCount: (unified.treasury || []).length,
       rawJournalsCount: (unified.journals || []).length,
+      rawStockMovementsCount: (unified.stockMovements || []).length,
+      rawProductsCount: (unified.products || []).length,
       rawFinSig: computeFinancialSyncSignature(unified),
       rawSeqVersion: Number(unified.settings?.sequencesNormalizedVersion || 0),
       rawRahmaSettled: Boolean(unified.settings?.rahma2049FrozenSettledV1)

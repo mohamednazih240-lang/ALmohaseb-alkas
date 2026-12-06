@@ -731,16 +731,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                            ((sm.type as string) === 'purchase_return' || (sm.type as string) === 'sale_return') ? 'مرتجع' :
                            (sm.type as string) === 'opening' ? 'رصيد افتتاحي' : 'تسوية جردية';
 
-        // Strict invoice resolution: always match by exact sourceId first; fallback checks BOTH number AND invoice type
+        // Strict invoice resolution: always match by exact sourceId first; fallback checks number, type, and exact return vs regular kind
         const expectedInvType = (sm.type === 'purchase' || sm.type === 'purchase_return')
           ? 'purchase'
           : (sm.type === 'sale' || sm.type === 'sale_return')
             ? 'sale'
             : null;
+        const isSmReturn = sm.type === 'sale_return' || sm.type === 'purchase_return';
         const linkedInv =
           (sm.sourceId ? db.invoices.find(i => i.id === sm.sourceId) : undefined) ||
           (sm.refNumber && expectedInvType
-            ? db.invoices.find(i => String(i.number).trim() === String(sm.refNumber).trim() && i.type === expectedInvType)
+            ? db.invoices.find(i => {
+                if (i.invoiceKind === 'quote' || (i.invoiceKind as string) === 'order') return false;
+                const isInvReturn = i.invoiceKind === 'sale_return' || i.invoiceKind === 'purchase_return';
+                if (isInvReturn !== isSmReturn) return false;
+                if (isSmReturn) return i.invoiceKind === sm.type && String(i.number).trim() === String(sm.refNumber).trim();
+                return String(i.number).trim() === String(sm.refNumber).trim() && i.type === expectedInvType;
+              })
             : undefined);
 
         const partyLabelFallback = sm.type === 'purchase' ? 'مورد' : sm.type === 'sale' ? 'عميل' : '';
@@ -758,8 +765,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         });
       });
     } else {
-      // Fallback: Invoices, Returns, Adjustments
-      db.invoices.filter(inv => inv.type === 'purchase').forEach(inv => {
+      // Fallback: Invoices, Returns, Adjustments (strictly excluding quotes, orders, and return invoices to prevent double-counting with db.returns)
+      db.invoices
+        .filter(
+          inv =>
+            inv.type === 'purchase' &&
+            inv.invoiceKind !== 'quote' &&
+            (inv.invoiceKind as string) !== 'order' &&
+            inv.invoiceKind !== 'sale_return' &&
+            inv.invoiceKind !== 'purchase_return'
+        )
+        .forEach(inv => {
         inv.items.filter(item => item.productId === product.id || normalizeArabicText(item.productName) === normPName).forEach(item => {
           moves.push({
             date: inv.date,
@@ -773,7 +789,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         });
       });
 
-      db.invoices.filter(inv => inv.type === 'sale').forEach(inv => {
+      db.invoices
+        .filter(
+          inv =>
+            inv.type === 'sale' &&
+            inv.invoiceKind !== 'quote' &&
+            (inv.invoiceKind as string) !== 'order' &&
+            inv.invoiceKind !== 'sale_return' &&
+            inv.invoiceKind !== 'purchase_return'
+        )
+        .forEach(inv => {
         inv.items.filter(item => item.productId === product.id || normalizeArabicText(item.productName) === normPName).forEach(item => {
           moves.push({
             date: inv.date,

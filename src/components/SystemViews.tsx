@@ -273,9 +273,14 @@ import {
   logAudit,
   formatMoney,
   isBranchMawan,
+  isBranchMatch,
   getBranchExpectedPin,
   cacheCompanyLogoLocally,
-  markRecordsDeleted
+  markRecordsDeleted,
+  roundMoney,
+  calculateCustomerBalance,
+  calculateSupplierBalance,
+  isVoucherLinkedToInvoice
 } from '../services/accountingStorage';
 import { updateCompany, getActiveTenantId } from '../services/tenantService';
 import { pushDatabaseToCloud } from '../services/cloudSyncService';
@@ -505,15 +510,29 @@ export const SystemViews: React.FC<SystemViewsProps> = ({
   const runIntegrityCheck = () => {
     const errors: string[] = [];
 
-    // 1. Check Invoice totals match sum of items
+    // 1. Check Invoice totals, paid+remaining consistency, product references, and linked vouchers/treasury
     db.invoices.forEach(inv => {
-      const computedSubtotal = inv.items.reduce((s, it) => s + it.total, 0);
+      const isQuoteOrOrder = inv.invoiceKind === 'quote' || (inv.invoiceKind as string) === 'order';
+      const computedSubtotal = roundMoney(inv.items.reduce((s, it) => s + (Number(it.total) || 0), 0));
       const computedTotal = Math.max(
         0,
-        Number((computedSubtotal - (inv.discount || 0) + (inv.tax || 0) + (inv.extraIncomeVal || 0)).toFixed(2))
+        roundMoney(computedSubtotal - (inv.discount || 0) + (inv.tax || 0) + (inv.extraIncomeVal || 0))
       );
       if (Math.abs(computedTotal - inv.total) > 0.05) {
         errors.push(`الفاتورة رقم ${inv.number}: إجمالي الفاتورة (${inv.total}) لا يطابق صافي الفاتورة (${computedTotal}).`);
+      }
+      if (!isQuoteOrOrder && Math.abs(roundMoney((inv.paid || 0) + (inv.remaining || 0)) - roundMoney(inv.total || 0)) > 0.05) {
+        errors.push(`الفاتورة رقم ${inv.number}: المدفوع (${inv.paid}) + المتبقي (${inv.remaining}) لا يساوي الإجمالي (${inv.total}).`);
+      }
+      if (!isQuoteOrOrder && (Number(inv.paid) || 0) > 0) {
+        const expectedVoucherType = (inv.type === 'sale' || inv.invoiceKind === 'sale' || inv.invoiceKind === 'wholesale' || inv.invoiceKind === 'purchase_return')
+          ? 'receipt'
+          : 'payment';
+        const hasVoucher = (db.vouchers || []).some(v => v.type === expectedVoucherType && isVoucherLinkedToInvoice(v, inv));
+        const hasTreasury = (db.treasury || []).some(t => t.sourceId === inv.id || t.invoiceId === inv.id);
+        if (!hasVoucher && !hasTreasury) {
+          errors.push(`الفاتورة رقم ${inv.number}: مسجل عليها سداد (${inv.paid}) بدون سند أو حركة خزينة مرتبطة.`);
+        }
       }
       // Check items reference valid products
       inv.items.forEach(it => {
@@ -532,10 +551,51 @@ export const SystemViews: React.FC<SystemViewsProps> = ({
       }
     });
 
-    // 3. Check stock movements consistency
+    // 3. Check stock movements consistency (valid product + valid source invoice where applicable)
     db.stockMovements.forEach(sm => {
       if (!db.products.some(p => p.id === sm.productId)) {
         errors.push(`حركة مخزون بتاريخ ${sm.date} مرتبطة بصنف محذوف.`);
+      }
+      if (
+        sm.sourceId &&
+        (sm.type === 'sale' || sm.type === 'purchase' || sm.type === 'sale_return' || sm.type === 'purchase_return') &&
+        !db.invoices.some(inv => inv.id === sm.sourceId)
+      ) {
+        errors.push(`حركة مخزون (${sm.productName}) بتاريخ ${sm.date} تشير إلى فاتورة محذوفة.`);
+      }
+    });
+
+    // 4. Check expenses and revenues have linked treasury & journal entries
+    (db.expenses || []).forEach(exp => {
+      if ((Number(exp.amount) || 0) <= 0) return;
+      if (!(db.treasury || []).some(t => t.sourceId === exp.id)) {
+        errors.push(`المصروف (${exp.category}) رقم ${exp.number || exp.id}: غير مسمّع في حركة الخزينة.`);
+      }
+      if (!(db.journals || []).some(j => j.sourceId === exp.id)) {
+        errors.push(`المصروف (${exp.category}) رقم ${exp.number || exp.id}: لا يملك قيد يومية مرتبط.`);
+      }
+    });
+    (db.revenues || []).forEach(rev => {
+      if ((Number(rev.amount) || 0) <= 0) return;
+      if (!(db.treasury || []).some(t => t.sourceId === rev.id)) {
+        errors.push(`الإيراد (${rev.category}) رقم ${rev.number || rev.id}: غير مسمّع في حركة الخزينة.`);
+      }
+      if (!(db.journals || []).some(j => j.sourceId === rev.id)) {
+        errors.push(`الإيراد (${rev.category}) رقم ${rev.number || rev.id}: لا يملك قيد يومية مرتبط.`);
+      }
+    });
+
+    // 5. Check customer & supplier cached balances match dynamically calculated balances
+    (db.customers || []).forEach(c => {
+      const calc = calculateCustomerBalance(db, c.id);
+      if (Math.abs((Number(c.balance) || 0) - calc) > 0.05) {
+        errors.push(`رصيد العميل (${c.name}): المسجل (${c.balance}) لا يطابق الرصيد المحسوب (${calc}).`);
+      }
+    });
+    (db.suppliers || []).forEach(s => {
+      const calc = calculateSupplierBalance(db, s.id);
+      if (Math.abs((Number(s.balance) || 0) - calc) > 0.05) {
+        errors.push(`رصيد المورد (${s.name}): المسجل (${s.balance}) لا يطابق الرصيد المحسوب (${calc}).`);
       }
     });
 
@@ -1317,9 +1377,19 @@ export const SystemViews: React.FC<SystemViewsProps> = ({
             {(db.branches || [
               { id: 'br_main', name: 'الفرع الرئيسي', code: 'BR-01', isMain: true }
             ]).map(b => {
-              const branchInvoices = (db.invoices || []).filter(inv => inv.branchId === b.id);
+              const branchInvoices = (db.invoices || []).filter(
+                inv =>
+                  isBranchMatch(inv.branchId, b.id) &&
+                  inv.invoiceKind !== 'quote' &&
+                  (inv.invoiceKind as string) !== 'order'
+              );
               const branchSales = branchInvoices
-                .filter(inv => inv.type === 'sale')
+                .filter(
+                  inv =>
+                    (inv.type === 'sale' || inv.invoiceKind === 'sale' || inv.invoiceKind === 'wholesale') &&
+                    inv.invoiceKind !== 'sale_return' &&
+                    inv.invoiceKind !== 'purchase_return'
+                )
                 .reduce((sum, inv) => sum + (Number(inv.total) || 0), 0);
 
               return (

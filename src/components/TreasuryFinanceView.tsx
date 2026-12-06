@@ -466,7 +466,7 @@ export const TreasuryFinanceView: React.FC<TreasuryFinanceViewProps> = ({
           }
         }
 
-        // Update treasury entry in place
+        // Update treasury entry in place (or backfill if missing)
         const trIdx = updated.treasury.findIndex(t => t.sourceId === editingSimple.id || t.id.includes(editingSimple.id));
         if (trIdx !== -1) {
           updated.treasury[trIdx].amount = cleanAmt;
@@ -474,9 +474,29 @@ export const TreasuryFinanceView: React.FC<TreasuryFinanceViewProps> = ({
           updated.treasury[trIdx].method = simpleMethod;
           updated.treasury[trIdx].description = `${isExpense ? 'مصروف' : 'إيراد'} (${currentBranch.name}): ${record.category} (${record.description})`;
           updated.treasury[trIdx].updatedAt = nowIso;
+        } else {
+          const nextTrMissing = getNextUniqueTreasuryNumber(updated);
+          const detMissingTrId = isExpense ? `tr_expense_${editingSimple.id}_p0_out` : `tr_revenue_${editingSimple.id}_p0_in`;
+          updated.treasury.unshift({
+            id: detMissingTrId,
+            number: nextTrMissing.number,
+            date: simpleDate,
+            createdAt: editingSimple.createdAt || nowIso,
+            updatedAt: nowIso,
+            direction: isExpense ? 'out' : 'in',
+            amount: cleanAmt,
+            method: simpleMethod,
+            description: `${isExpense ? 'مصروف' : 'إيراد'} (${currentBranch.name}): ${record.category} (${record.description})`,
+            sourceType: isExpense ? 'expense' : 'revenue',
+            sourceId: editingSimple.id,
+            refNumber: simpleNumber,
+            branchId: targetBranchId,
+            branchName: currentBranch.name
+          });
+          updated.settings.nextTreasury = Math.max(updated.settings.nextTreasury || 1, nextTrMissing.nextSeq + 1);
         }
 
-        // Update journal entry & cash/bank account in place
+        // Update journal entry & cash/bank account in place (or backfill if missing)
         const jIdx = updated.journals.findIndex(j => j.sourceId === editingSimple.id);
         if (jIdx !== -1) {
           const lines = updated.journals[jIdx].lines || [];
@@ -508,6 +528,46 @@ export const TreasuryFinanceView: React.FC<TreasuryFinanceViewProps> = ({
             await appAlert(editBalCheck.reason || 'القيد المحاسبي المعدل غير متوازن.', { variant: 'error' });
             return;
           }
+        } else {
+          const nextJMissing = getNextUniqueJournalNumber(updated);
+          const fallbackExpAcc = updated.accounts.find(a => a.id === 'acc_exp') || updated.accounts.find(a => a.type === 'expense') || { id: 'acc_exp', code: '5201', name: 'مصروفات عمومية وإدارية' };
+          const fallbackRevAcc = updated.accounts.find(a => a.id === 'acc_other_rev') || updated.accounts.find(a => a.type === 'revenue') || { id: 'acc_other_rev', code: '4201', name: 'إيرادات أخرى' };
+          const rebuiltJournal: JournalEntry = isExpense
+            ? {
+                id: `jrn_expense_${editingSimple.id}`,
+                number: nextJMissing.number,
+                date: simpleDate,
+                description: `إثبات مصروف (${currentBranch.name}): ${record.category} - ${record.description}`,
+                sourceType: 'expense',
+                sourceId: editingSimple.id,
+                lines: [
+                  { accountId: fallbackExpAcc.id, accountCode: fallbackExpAcc.code, accountName: fallbackExpAcc.name, debit: cleanAmt, credit: 0, notes: `${record.category} (${currentBranch.name})` },
+                  { accountId: cashAcc.id, accountCode: cashAcc.code, accountName: cashAcc.name, debit: 0, credit: cleanAmt, notes: `سداد بطريقة ${simpleMethod}` }
+                ],
+                createdAt: editingSimple.createdAt || nowIso,
+                updatedAt: nowIso
+              }
+            : {
+                id: `jrn_revenue_${editingSimple.id}`,
+                number: nextJMissing.number,
+                date: simpleDate,
+                description: `إثبات إيراد: ${record.category} - ${record.description}`,
+                sourceType: 'revenue',
+                sourceId: editingSimple.id,
+                lines: [
+                  { accountId: cashAcc.id, accountCode: cashAcc.code, accountName: cashAcc.name, debit: cleanAmt, credit: 0, notes: `تحصيل بطريقة ${simpleMethod}` },
+                  { accountId: fallbackRevAcc.id, accountCode: fallbackRevAcc.code, accountName: fallbackRevAcc.name, debit: 0, credit: cleanAmt, notes: record.category }
+                ],
+                createdAt: editingSimple.createdAt || nowIso,
+                updatedAt: nowIso
+              };
+          const editBalCheck = assertJournalBalanced(rebuiltJournal);
+          if (!editBalCheck.balanced) {
+            await appAlert(editBalCheck.reason || 'القيد المحاسبي المعدل غير متوازن.', { variant: 'error' });
+            return;
+          }
+          updated.journals.unshift(rebuiltJournal);
+          updated.settings.nextJournal = Math.max(updated.settings.nextJournal || 1, nextJMissing.nextSeq + 1);
         }
 
         logAudit(
@@ -547,7 +607,7 @@ export const TreasuryFinanceView: React.FC<TreasuryFinanceViewProps> = ({
           branchName: currentBranch.name
         });
 
-        const expAcc = updated.accounts.find(a => a.id === 'acc_exp')!;
+        const expAcc = updated.accounts.find(a => a.id === 'acc_exp') || updated.accounts.find(a => a.type === 'expense') || { id: 'acc_exp', code: '5201', name: 'مصروفات عمومية وإدارية' };
         const nextJExp = getNextUniqueJournalNumber(updated);
         const jEntry: JournalEntry = {
           id: `jrn_expense_${recId}`,
@@ -593,7 +653,7 @@ export const TreasuryFinanceView: React.FC<TreasuryFinanceViewProps> = ({
           branchName: currentBranch.name
         });
 
-        const revAcc = updated.accounts.find(a => a.id === 'acc_other_rev')!;
+        const revAcc = updated.accounts.find(a => a.id === 'acc_other_rev') || updated.accounts.find(a => a.type === 'revenue') || { id: 'acc_other_rev', code: '4201', name: 'إيرادات أخرى' };
         const nextJRev = getNextUniqueJournalNumber(updated);
         const jEntry: JournalEntry = {
           id: `jrn_revenue_${recId}`,

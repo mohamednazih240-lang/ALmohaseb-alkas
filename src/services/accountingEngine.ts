@@ -43,6 +43,10 @@ import {
   partitionInvoicePaymentsForAutoPortion,
   getNextUniqueVoucherNumber,
   getNextUniqueTreasuryNumber,
+  getNextUniqueJournalNumber,
+  getMethodAccountId,
+  defaultAccounts,
+  rebalanceJournalPrecision,
   syncInvoiceVouchers,
   deduplicatePartiesAndRepairReferences,
   reconcileInvoicePartyIntegrity
@@ -174,6 +178,17 @@ export function validateDbTransactionIntegrity(
         return { ok: false, error: `كمية أو سعر غير صالح للصنف "${item.productName}" في الفاتورة #${inv.number}.` };
       }
     }
+    if (inv.invoiceKind !== 'quote' && (inv.invoiceKind as string) !== 'order' && Array.isArray(inv.items) && inv.items.length > 0) {
+      const invMovements = (nextDb.stockMovements || []).filter(sm => sm && sm.sourceId === inv.id);
+      for (const item of inv.items) {
+        if (!item.productId || !invMovements.some(sm => sm.productId === item.productId)) {
+          return {
+            ok: false,
+            error: `تعذر إثبات الحركة المخزنية للصنف "${item.productName || item.productCode || 'غير معروف'}" في الفاتورة #${inv.number}.`
+          };
+        }
+      }
+    }
   }
 
   for (const vId of impactedVoucherIds) {
@@ -221,6 +236,7 @@ export function postInvoiceTransaction(
     const rawQty = Number(it.qty);
     const rawPrice = Number(it.unitPrice);
     const rawDisc = Number(it.discount ?? 0);
+    const rawTax = Number(it.taxRate ?? 0);
     if (!isFinitePositive(rawQty)) {
       return { success: false, db, message: `⚠️ الكمية غير صالحة للصنف "${it.productName || 'غير معروف'}". يجب أن تكون أكبر من صفر.` };
     }
@@ -230,14 +246,18 @@ export function postInvoiceTransaction(
     if (!isFiniteNonNegative(rawDisc)) {
       return { success: false, db, message: `⚠️ الخصم غير صالح للصنف "${it.productName || 'غير معروف'}".` };
     }
+    if (!isFiniteNonNegative(rawTax)) {
+      return { success: false, db, message: `⚠️ ضريبة الصنف غير صالحة للصنف "${it.productName || 'غير معروف'}".` };
+    }
     it.qty = roundQty(rawQty);
     it.unitPrice = roundMoney(rawPrice);
     it.discount = roundMoney(rawDisc);
+    it.taxRate = roundMoney(rawTax);
     const lineGross = roundMoney(it.qty * it.unitPrice);
     if (toCents(it.discount) > toCents(lineGross)) {
       return { success: false, db, message: `⚠️ خصم الصنف "${it.productName}" يتجاوز إجمالي السطر.` };
     }
-    it.total = roundMoney(lineGross - it.discount);
+    it.total = roundMoney(Math.max(0, lineGross - it.discount + it.taxRate));
   }
 
   workingInvoice.subtotal = roundMoney(Number(workingInvoice.subtotal ?? workingInvoice.items.reduce((s, x) => s + x.total, 0)));
@@ -331,7 +351,13 @@ export function postInvoiceTransaction(
   // 1. Remove previous linked items if updating an existing invoice to prevent stale orphaned records
   const previousInvIdx = (() => {
     const byId = updated.invoices.findIndex(i => i.id === invoiceId);
-    return byId > -1 ? byId : updated.invoices.findIndex(i => i.number === invoiceNumber && i.type === workingInvoice.type);
+    if (byId > -1) return byId;
+    return updated.invoices.findIndex(i => {
+      if (i.number !== invoiceNumber || i.invoiceKind === 'quote' || (i.invoiceKind as string) === 'order') return false;
+      if (isSaleReturn) return i.invoiceKind === 'sale_return';
+      if (isPurchaseReturn) return i.invoiceKind === 'purchase_return';
+      return i.type === workingInvoice.type && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return';
+    });
   })();
   if (previousInvIdx > -1) {
     const prev = updated.invoices[previousInvIdx];
@@ -397,12 +423,12 @@ export function postInvoiceTransaction(
     });
     let prod = matchRes.exactMatch;
 
-    // Rule: Sales & Sale Returns MUST use existing catalog items — block phantom creation
-    if (!prod && (isSale || isSaleReturn || workingInvoice.invoiceKind === 'quote')) {
+    // Rule: Sales, Returns, and Quotes MUST use existing catalog items — block phantom creation or silent skips
+    if (!prod && (isSale || isSaleReturn || isPurchaseReturn || workingInvoice.invoiceKind === 'quote')) {
       return {
         success: false,
         db,
-        message: `⚠️ لا يمكن ترحيل فاتورة البيع: الصنف "${item.productName || item.productCode || 'غير معروف'}" غير مسجل في دليل الأصناف. يرجى اختياره من الكتالوج المعتمد.`
+        message: `⚠️ لا يمكن ترحيل الفاتورة: الصنف "${item.productName || item.productCode || 'غير معروف'}" غير مسجل في دليل الأصناف. يرجى اختياره من الكتالوج المعتمد.`
       };
     }
 
@@ -733,7 +759,7 @@ export function postManualVoucherTransaction(
     const targetInv =
       (voucherToSave.invoiceId ? updated.invoices.find(i => i.id === voucherToSave.invoiceId) : undefined) ||
       (!voucherToSave.invoiceId && voucherToSave.referenceNumber
-        ? updated.invoices.find(i => i.number === voucherToSave.referenceNumber && i.type === expectedInvType)
+        ? updated.invoices.find(i => i.number === voucherToSave.referenceNumber && i.type === expectedInvType && i.invoiceKind !== 'quote' && (i.invoiceKind as string) !== 'order' && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return')
         : undefined);
     if (targetInv) {
       voucherToSave.invoiceId = targetInv.id;
@@ -808,13 +834,17 @@ export function postManualVoucherTransaction(
 
     // Rebuild invoice treasury entries for auto vouchers
     const priorTrTimes = new Map<string, string>();
+    const priorTrNumbers = new Map<string, string>();
     const cleanInvIdForAuto = cleanIdPart(linkedAutoTargetInv.id);
     updated.treasury = updated.treasury.filter(t => {
       const match =
         t.sourceId === linkedAutoTargetInv.id ||
         t.invoiceId === linkedAutoTargetInv.id ||
         t.id.startsWith(`tr_${expectedSmType}_${cleanInvIdForAuto}_`);
-      if (match && t.id && t.createdAt) priorTrTimes.set(t.id, t.createdAt);
+      if (match && t.id) {
+        if (t.createdAt) priorTrTimes.set(t.id, t.createdAt);
+        if (t.number) priorTrNumbers.set(t.id, String(t.number).trim());
+      }
       return !match;
     });
 
@@ -824,8 +854,13 @@ export function postManualVoucherTransaction(
       const slotIdx = splitMatch ? parseInt(splitMatch[1], 10) : idx;
       const trId = getDeterministicTreasuryId(expectedSmType, linkedAutoTargetInv.id, slotIdx, trDir);
       activeTrIds.push(trId);
+      const existingAutoTrNum = priorTrNumbers.get(trId);
+      const autoTrSeq = (!existingAutoTrNum || !/^\d+$/.test(existingAutoTrNum))
+        ? getNextUniqueTreasuryNumber(updated)
+        : null;
       updated.treasury.unshift({
         id: trId,
+        number: autoTrSeq ? autoTrSeq.number : existingAutoTrNum!,
         date: av.date || linkedAutoTargetInv.date,
         createdAt: priorTrTimes.get(trId) || linkedAutoTargetInv.createdAt || new Date().toISOString(),
         direction: trDir,
@@ -839,6 +874,9 @@ export function postManualVoucherTransaction(
         branchId: linkedAutoTargetInv.branchId || branchId,
         branchName: linkedAutoTargetInv.branchName || voucherToSave.branchName || 'الفرع الرئيسي'
       });
+      if (autoTrSeq && updated.settings) {
+        updated.settings.nextTreasury = Math.max(updated.settings.nextTreasury || 1, autoTrSeq.nextSeq + 1);
+      }
     });
     unblockActiveRecordIds(updated, [...activeTrIds, voucherToSave.id]);
 
@@ -853,24 +891,39 @@ export function postManualVoucherTransaction(
         }
       : linkedAutoTargetInv;
     const detJrnId = getDeterministicJournalId(expectedSmType, linkedAutoTargetInv.id);
-    const refreshedJrn = createInvoiceJournal(updated, invForJrn);
+    const jIdx = updated.journals.findIndex(j => j.id === detJrnId || j.sourceId === linkedAutoTargetInv.id);
+    const existingInvJNum = jIdx > -1 ? updated.journals[jIdx].number : undefined;
+    const refreshedJrn = createInvoiceJournal(updated, invForJrn, existingInvJNum);
     refreshedJrn.id = detJrnId;
     refreshedJrn.sourceId = linkedAutoTargetInv.id;
     linkedAutoTargetInv.journalEntryId = detJrnId;
     verifyJournalId = detJrnId;
-    const jIdx = updated.journals.findIndex(j => j.id === detJrnId || j.sourceId === linkedAutoTargetInv.id);
     if (jIdx > -1) updated.journals[jIdx] = refreshedJrn;
     else updated.journals.unshift(refreshedJrn);
   } else {
     // 2. Clean any old treasury entries (including direction changes) & insert fresh deterministic treasury entry
-    updated.treasury = updated.treasury.filter(
-      t => t.sourceId !== voucherId && !t.id.startsWith(`tr_voucher_${cleanIdPart(voucherId)}_`)
-    );
-    const deterministicTrId = `tr_voucher_${cleanIdPart(voucherId)}_${trDirection}`;
+    const cleanVIdManual = cleanIdPart(voucherId);
+    let existingManualTrNum: string | undefined;
+    let existingManualTrCreatedAt: string | undefined;
+    updated.treasury = updated.treasury.filter(t => {
+      const match = t.sourceId === voucherId || t.id.startsWith(`tr_voucher_${cleanVIdManual}_`);
+      if (match) {
+        if (!existingManualTrNum && t.number && /^\d+$/.test(String(t.number).trim())) {
+          existingManualTrNum = String(t.number).trim();
+        }
+        if (!existingManualTrCreatedAt && t.createdAt) {
+          existingManualTrCreatedAt = t.createdAt;
+        }
+      }
+      return !match;
+    });
+    const deterministicTrId = `tr_voucher_${cleanVIdManual}_${trDirection}`;
+    const manualTrSeq = existingManualTrNum ? null : getNextUniqueTreasuryNumber(updated);
     const trEntry: TreasuryEntry = {
       id: deterministicTrId,
+      number: manualTrSeq ? manualTrSeq.number : existingManualTrNum!,
       date: voucherToSave.date,
-      createdAt: voucherToSave.createdAt || new Date().toISOString(),
+      createdAt: existingManualTrCreatedAt || voucherToSave.createdAt || new Date().toISOString(),
       direction: trDirection,
       amount: voucherToSave.amount,
       method: voucherToSave.paymentMethod,
@@ -883,6 +936,9 @@ export function postManualVoucherTransaction(
       branchName: voucherToSave.branchName || 'الفرع الرئيسي'
     };
     updated.treasury.unshift(trEntry);
+    if (manualTrSeq && updated.settings) {
+      updated.settings.nextTreasury = Math.max(updated.settings.nextTreasury || 1, manualTrSeq.nextSeq + 1);
+    }
     unblockActiveRecordIds(updated, [voucherId, deterministicTrId]);
 
     // 3. Balanced journal entry
@@ -906,7 +962,7 @@ export function postManualVoucherTransaction(
       const expectedInvType = vType === 'receipt' ? 'sale' : 'purchase';
       const inv =
         (invId ? updated.invoices.find(i => i.id === invId) : undefined) ||
-        (!invId && refNum ? updated.invoices.find(i => i.number === refNum && i.type === expectedInvType) : undefined);
+        (!invId && refNum ? updated.invoices.find(i => i.number === refNum && i.type === expectedInvType && i.invoiceKind !== 'quote' && (i.invoiceKind as string) !== 'order' && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return') : undefined);
       if (!inv) return;
       inv.paid = roundMoney(Math.min(Number(inv.total) || 0, Math.max(0, (Number(inv.paid) || 0) + deltaAmount)));
       inv.remaining = roundMoney(Math.max(0, (Number(inv.total) || 0) - inv.paid));
@@ -923,12 +979,12 @@ export function postManualVoucherTransaction(
     const prevInvMatch = prevVoucher && (prevVoucher.invoiceId || prevVoucher.referenceNumber)
       ? (prevVoucher.invoiceId
           ? updated.invoices.find(i => i.id === prevVoucher.invoiceId)
-          : updated.invoices.find(i => i.number === prevVoucher.referenceNumber && i.type === expectedInvTypeFromType(prevVoucher.type)))
+          : updated.invoices.find(i => i.number === prevVoucher.referenceNumber && i.type === expectedInvTypeFromType(prevVoucher.type) && i.invoiceKind !== 'quote' && (i.invoiceKind as string) !== 'order' && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return'))
       : undefined;
     const currInvMatch = (voucherToSave.invoiceId || voucherToSave.referenceNumber)
       ? (voucherToSave.invoiceId
           ? updated.invoices.find(i => i.id === voucherToSave.invoiceId)
-          : updated.invoices.find(i => i.number === voucherToSave.referenceNumber && i.type === expectedInvTypeFromType(voucherToSave.type)))
+          : updated.invoices.find(i => i.number === voucherToSave.referenceNumber && i.type === expectedInvTypeFromType(voucherToSave.type) && i.invoiceKind !== 'quote' && (i.invoiceKind as string) !== 'order' && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return'))
       : undefined;
 
     if (prevVoucher && prevInvMatch && (!currInvMatch || prevInvMatch.id !== currInvMatch.id)) {
@@ -1299,7 +1355,7 @@ export function cancelOrDeleteVoucherTransaction(
     const linkedInv =
       (targetVoucher.invoiceId ? updated.invoices.find(i => i.id === targetVoucher.invoiceId) : undefined) ||
       (!targetVoucher.invoiceId && targetVoucher.referenceNumber
-        ? updated.invoices.find(i => i.number === targetVoucher.referenceNumber && i.type === expectedInvType)
+        ? updated.invoices.find(i => i.number === targetVoucher.referenceNumber && i.type === expectedInvType && i.invoiceKind !== 'quote' && (i.invoiceKind as string) !== 'order' && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return')
         : undefined);
     if (linkedInv) {
       const voucherAmt = Number(targetVoucher.amount) || 0;
@@ -2118,19 +2174,23 @@ export function reconcileAndDeduplicateAllFinancialRecords(db: AccountingDB): {
       }
     }
 
-    // 1.3 Ensure every posted invoice has exactly one balanced General Ledger journal entry
+    // 1.3 Ensure every posted invoice has exactly one balanced General Ledger journal entry matching current invoice & COGS
     const detJournalId = getDeterministicJournalId(expectedSourceType, inv.id);
     const matchingInvJournals = updated.journals.filter(j => j && (j.sourceId === inv.id || j.id === detJournalId || (inv.journalEntryId && j.id === inv.journalEntryId)));
+    const invForJournal: Invoice = manualInstallmentsPaid > 0
+      ? {
+          ...inv,
+          paid: autoExpectedPaid,
+          remaining: roundMoney(Math.max(0, total - autoExpectedPaid)),
+          payments: autoExpectedPaid > 0 ? partitionInvoicePaymentsForAutoPortion(inv, autoExpectedPaid) : [],
+          paymentMethod: autoExpectedPaid <= 0 ? 'آجل' : resolvedMethod
+        }
+      : inv;
+    if (!updated.accounts || updated.accounts.length === 0) {
+      updated.accounts = defaultAccounts();
+    }
+
     if (matchingInvJournals.length === 0) {
-      const invForJournal: Invoice = manualInstallmentsPaid > 0
-        ? {
-            ...inv,
-            paid: autoExpectedPaid,
-            remaining: roundMoney(Math.max(0, total - autoExpectedPaid)),
-            payments: autoExpectedPaid > 0 ? partitionInvoicePaymentsForAutoPortion(inv, autoExpectedPaid) : [],
-            paymentMethod: autoExpectedPaid <= 0 ? 'آجل' : resolvedMethod
-          }
-        : inv;
       const newJrn = createInvoiceJournal(updated, invForJournal);
       newJrn.id = detJournalId;
       newJrn.sourceId = inv.id;
@@ -2138,12 +2198,39 @@ export function reconcileAndDeduplicateAllFinancialRecords(db: AccountingDB): {
       unblockActiveRecordIds(updated, [detJournalId]);
       updated.journals.unshift(newJrn);
       fixedDiscrepanciesCount++;
-    } else if (matchingInvJournals.length > 1) {
-      const keepId = matchingInvJournals.find(j => j.id === detJournalId)?.id || matchingInvJournals[0].id;
-      const dropIds = new Set(matchingInvJournals.filter(j => j.id !== keepId).map(j => j.id));
-      updated.journals = updated.journals.filter(j => !dropIds.has(j.id));
-      inv.journalEntryId = keepId;
-      fixedDiscrepanciesCount += dropIds.size;
+    } else {
+      if (matchingInvJournals.length > 1) {
+        const keepId = matchingInvJournals.find(j => j.id === detJournalId)?.id || matchingInvJournals[0].id;
+        const dropIds = new Set(matchingInvJournals.filter(j => j.id !== keepId).map(j => j.id));
+        updated.journals = updated.journals.filter(j => !dropIds.has(j.id));
+        inv.journalEntryId = keepId;
+        fixedDiscrepanciesCount += dropIds.size;
+      }
+      const existingJ = updated.journals.find(j => j.sourceId === inv.id || j.id === detJournalId || (inv.journalEntryId && j.id === inv.journalEntryId));
+      if (existingJ) {
+        const existingValidNum = existingJ.number && /^\d+$/.test(String(existingJ.number).trim())
+          ? String(existingJ.number).trim()
+          : undefined;
+        const expectedJrn = createInvoiceJournal(updated, invForJournal, existingValidNum);
+        const lineSig = (j: JournalEntry) =>
+          (j.lines || []).map(l => `${l.accountId}|${toCents(Number(l.debit) || 0)}|${toCents(Number(l.credit) || 0)}`).join(';');
+        const isUnbalanced = !assertJournalBalanced(existingJ).balanced;
+        const isDrifted =
+          existingJ.date !== invDate ||
+          lineSig(existingJ) !== lineSig(expectedJrn) ||
+          existingJ.sourceId !== inv.id ||
+          inv.journalEntryId !== existingJ.id;
+
+        if (isUnbalanced || isDrifted) {
+          expectedJrn.id = existingJ.id || detJournalId;
+          expectedJrn.sourceId = inv.id;
+          expectedJrn.createdAt = existingJ.createdAt || expectedJrn.createdAt;
+          const jPos = updated.journals.findIndex(j => j.id === existingJ.id);
+          if (jPos > -1) updated.journals[jPos] = expectedJrn;
+          inv.journalEntryId = expectedJrn.id;
+          fixedDiscrepanciesCount++;
+        }
+      }
     }
   });
 
@@ -2253,14 +2340,202 @@ export function reconcileAndDeduplicateAllFinancialRecords(db: AccountingDB): {
       }
       fixedDiscrepanciesCount++;
     }
+
+    // 2.5 Ensure every active manual voucher has exactly ONE balanced General Ledger journal entry
+    if (!deletedIdsForManualV.has(`jrn_voucher_${cleanVId}`) && v.paymentMethod !== 'آجل') {
+      const detVJournalId = `jrn_voucher_${cleanVId}`;
+      const matchedVJournals = updated.journals.filter(
+        j => j && (j.id === detVJournalId || j.sourceId === v.id || (v.journalEntryId && j.id === v.journalEntryId))
+      );
+      if (matchedVJournals.length > 1) {
+        const keepId = matchedVJournals.find(j => j.id === detVJournalId)?.id || matchedVJournals[0].id;
+        const dropSet = new Set(matchedVJournals.filter(j => j.id !== keepId).map(j => j.id));
+        updated.journals = updated.journals.filter(j => !dropSet.has(j.id));
+        v.journalEntryId = keepId;
+        fixedDiscrepanciesCount += dropSet.size;
+      }
+      const existingVJ = updated.journals.find(
+        j => j && (j.id === detVJournalId || j.sourceId === v.id || (v.journalEntryId && j.id === v.journalEntryId))
+      );
+      if (!existingVJ) {
+        const createdVJ = createVoucherJournal(updated, v);
+        createdVJ.id = detVJournalId;
+        createdVJ.sourceId = v.id;
+        createdVJ.createdAt = v.createdAt || createdVJ.createdAt;
+        v.journalEntryId = detVJournalId;
+        unblockActiveRecordIds(updated, [detVJournalId]);
+        updated.journals.unshift(createdVJ);
+        fixedDiscrepanciesCount++;
+      } else {
+        const existingVNum = existingVJ.number && /^\d+$/.test(String(existingVJ.number).trim())
+          ? String(existingVJ.number).trim()
+          : undefined;
+        const expectedVJ = createVoucherJournal(updated, v, existingVNum);
+        const lineSig = (j: JournalEntry) =>
+          (j.lines || []).map(l => `${l.accountId}|${toCents(Number(l.debit) || 0)}|${toCents(Number(l.credit) || 0)}`).join(';');
+        if (
+          !assertJournalBalanced(existingVJ).balanced ||
+          existingVJ.date !== v.date ||
+          lineSig(existingVJ) !== lineSig(expectedVJ) ||
+          existingVJ.sourceId !== v.id ||
+          v.journalEntryId !== existingVJ.id
+        ) {
+          expectedVJ.id = existingVJ.id || detVJournalId;
+          expectedVJ.sourceId = v.id;
+          expectedVJ.createdAt = existingVJ.createdAt || expectedVJ.createdAt;
+          const jPos = updated.journals.findIndex(j => j.id === existingVJ.id);
+          if (jPos > -1) updated.journals[jPos] = expectedVJ;
+          v.journalEntryId = expectedVJ.id;
+          fixedDiscrepanciesCount++;
+        }
+      }
+    }
   });
 
-  // 3. Reconcile Expenses ('out'), Revenues ('in'), and any remaining Treasury entries by sourceType / description
+  // 3. Reconcile Expenses ('out'), Revenues ('in'), and their Treasury + Journal propagation
   const expenseIds = new Set((updated.expenses || []).map(e => e.id));
   const revenueIds = new Set((updated.revenues || []).map(r => r.id));
 
+  (updated.expenses || []).forEach(exp => {
+    if (!exp || exp.id === undefined) return;
+    const amt = roundMoney(Number(exp.amount) || 0);
+    if (amt <= 0 || exp.method === 'آجل') return;
+    const branchId = exp.branchId || defaultBranchId;
+    const branchName = updated.branches?.find(b => b.id === branchId)?.name || defaultBranchName;
+    const detTrId = `tr_expense_${exp.id}_p0_out`;
+    const hasTr = updated.treasury.some(t => t && (t.sourceId === exp.id || t.id === detTrId));
+    if (!hasTr && !deletedIdsForManualV.has(detTrId)) {
+      const nextTr = getNextUniqueTreasuryNumber(updated);
+      updated.treasury.unshift({
+        id: detTrId,
+        number: nextTr.number,
+        date: exp.date || getTodayDate(),
+        createdAt: exp.createdAt || `${exp.date || getTodayDate()}T12:00:00.000Z`,
+        direction: 'out',
+        amount: amt,
+        method: exp.method || 'نقدي',
+        description: `مصروف (${branchName}): ${exp.category} (${exp.description || ''})`,
+        sourceType: 'expense',
+        sourceId: exp.id,
+        refNumber: exp.number,
+        branchId,
+        branchName
+      });
+      updated.settings.nextTreasury = Math.max(updated.settings.nextTreasury || 1, nextTr.nextSeq + 1);
+      fixedDiscrepanciesCount++;
+    }
+    const detJId = `jrn_expense_${exp.id}`;
+    const existingExpJ = updated.journals.find(j => j && (j.sourceId === exp.id || j.id === detJId));
+    const cashAcc = updated.accounts.find(a => a.id === getMethodAccountId(exp.method || 'نقدي')) || updated.accounts.find(a => a.id === 'acc_cash') || updated.accounts[0];
+    const expAcc = updated.accounts.find(a => a.id === 'acc_exp') || updated.accounts.find(a => a.type === 'expense') || cashAcc;
+    if (!existingExpJ && !deletedIdsForManualV.has(detJId) && cashAcc && expAcc) {
+      const nextJ = getNextUniqueJournalNumber(updated);
+      updated.journals.unshift(rebalanceJournalPrecision({
+        id: detJId,
+        number: nextJ.number,
+        date: exp.date || getTodayDate(),
+        description: `إثبات مصروف (${branchName}): ${exp.category} - ${exp.description || ''}`,
+        sourceType: 'expense',
+        sourceId: exp.id,
+        lines: [
+          { accountId: expAcc.id, accountCode: expAcc.code, accountName: expAcc.name, debit: amt, credit: 0, notes: `${exp.category} (${branchName})` },
+          { accountId: cashAcc.id, accountCode: cashAcc.code, accountName: cashAcc.name, debit: 0, credit: amt, notes: `سداد بطريقة ${exp.method || 'نقدي'}` }
+        ],
+        createdAt: exp.createdAt || new Date().toISOString()
+      }));
+      updated.settings.nextJournal = Math.max(updated.settings.nextJournal || 1, nextJ.nextSeq + 1);
+      fixedDiscrepanciesCount++;
+    } else if (existingExpJ && (!assertJournalBalanced(existingExpJ).balanced || existingExpJ.date !== exp.date) && cashAcc && expAcc) {
+      const rebuilt = rebalanceJournalPrecision({
+        ...existingExpJ,
+        date: exp.date || existingExpJ.date,
+        sourceType: 'expense',
+        sourceId: exp.id,
+        lines: [
+          { accountId: expAcc.id, accountCode: expAcc.code, accountName: expAcc.name, debit: amt, credit: 0, notes: `${exp.category} (${branchName})` },
+          { accountId: cashAcc.id, accountCode: cashAcc.code, accountName: cashAcc.name, debit: 0, credit: amt, notes: `سداد بطريقة ${exp.method || 'نقدي'}` }
+        ]
+      });
+      const jPos = updated.journals.findIndex(j => j.id === existingExpJ.id);
+      if (jPos > -1) updated.journals[jPos] = rebuilt;
+      fixedDiscrepanciesCount++;
+    }
+  });
+
+  (updated.revenues || []).forEach(rev => {
+    if (!rev || rev.id === undefined) return;
+    const amt = roundMoney(Number(rev.amount) || 0);
+    if (amt <= 0 || rev.method === 'آجل') return;
+    const branchId = rev.branchId || defaultBranchId;
+    const branchName = updated.branches?.find(b => b.id === branchId)?.name || defaultBranchName;
+    const detTrId = `tr_revenue_${rev.id}_p0_in`;
+    const hasTr = updated.treasury.some(t => t && (t.sourceId === rev.id || t.id === detTrId));
+    if (!hasTr && !deletedIdsForManualV.has(detTrId)) {
+      const nextTr = getNextUniqueTreasuryNumber(updated);
+      updated.treasury.unshift({
+        id: detTrId,
+        number: nextTr.number,
+        date: rev.date || getTodayDate(),
+        createdAt: rev.createdAt || `${rev.date || getTodayDate()}T12:00:00.000Z`,
+        direction: 'in',
+        amount: amt,
+        method: rev.method || 'نقدي',
+        description: `إيراد (${branchName}): ${rev.category} (${rev.description || ''})`,
+        sourceType: 'revenue',
+        sourceId: rev.id,
+        refNumber: rev.number,
+        branchId,
+        branchName
+      });
+      updated.settings.nextTreasury = Math.max(updated.settings.nextTreasury || 1, nextTr.nextSeq + 1);
+      fixedDiscrepanciesCount++;
+    }
+    const detJId = `jrn_revenue_${rev.id}`;
+    const existingRevJ = updated.journals.find(j => j && (j.sourceId === rev.id || j.id === detJId));
+    const cashAcc = updated.accounts.find(a => a.id === getMethodAccountId(rev.method || 'نقدي')) || updated.accounts.find(a => a.id === 'acc_cash') || updated.accounts[0];
+    const revAcc = updated.accounts.find(a => a.id === 'acc_other_rev') || updated.accounts.find(a => a.type === 'revenue') || cashAcc;
+    if (!existingRevJ && !deletedIdsForManualV.has(detJId) && cashAcc && revAcc) {
+      const nextJ = getNextUniqueJournalNumber(updated);
+      updated.journals.unshift(rebalanceJournalPrecision({
+        id: detJId,
+        number: nextJ.number,
+        date: rev.date || getTodayDate(),
+        description: `إثبات إيراد: ${rev.category} - ${rev.description || ''}`,
+        sourceType: 'revenue',
+        sourceId: rev.id,
+        lines: [
+          { accountId: cashAcc.id, accountCode: cashAcc.code, accountName: cashAcc.name, debit: amt, credit: 0, notes: `تحصيل بطريقة ${rev.method || 'نقدي'}` },
+          { accountId: revAcc.id, accountCode: revAcc.code, accountName: revAcc.name, debit: 0, credit: amt, notes: rev.category }
+        ],
+        createdAt: rev.createdAt || new Date().toISOString()
+      }));
+      updated.settings.nextJournal = Math.max(updated.settings.nextJournal || 1, nextJ.nextSeq + 1);
+      fixedDiscrepanciesCount++;
+    } else if (existingRevJ && (!assertJournalBalanced(existingRevJ).balanced || existingRevJ.date !== rev.date) && cashAcc && revAcc) {
+      const rebuilt = rebalanceJournalPrecision({
+        ...existingRevJ,
+        date: rev.date || existingRevJ.date,
+        sourceType: 'revenue',
+        sourceId: rev.id,
+        lines: [
+          { accountId: cashAcc.id, accountCode: cashAcc.code, accountName: cashAcc.name, debit: amt, credit: 0, notes: `تحصيل بطريقة ${rev.method || 'نقدي'}` },
+          { accountId: revAcc.id, accountCode: revAcc.code, accountName: revAcc.name, debit: 0, credit: amt, notes: rev.category }
+        ]
+      });
+      const jPos = updated.journals.findIndex(j => j.id === existingRevJ.id);
+      if (jPos > -1) updated.journals[jPos] = rebuilt;
+      fixedDiscrepanciesCount++;
+    }
+  });
+
   (updated.treasury || []).forEach(tr => {
-    if (!tr || tr.sourceType === 'freeze') return;
+    if (!tr) return;
+    if (!tr.number || !/^\d+$/.test(String(tr.number).trim())) {
+      const nextTr = getNextUniqueTreasuryNumber(updated);
+      tr.number = nextTr.number;
+      updated.settings.nextTreasury = Math.max(updated.settings.nextTreasury || 1, nextTr.nextSeq + 1);
+    }
+    if (tr.sourceType === 'freeze') return;
     let targetDir: 'in' | 'out' | null = null;
     if (tr.sourceType === 'expense' || (tr.sourceId && expenseIds.has(tr.sourceId))) {
       targetDir = 'out';

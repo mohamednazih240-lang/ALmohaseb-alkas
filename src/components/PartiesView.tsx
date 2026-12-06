@@ -303,20 +303,23 @@ export const PartiesView: React.FC<PartiesViewProps> = ({
       .filter(i => Boolean(party.id && i.partyId === party.id) && i.invoiceKind !== 'quote' && (i.invoiceKind as string) !== 'order' && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return')
       .forEach(inv => {
         if (isCustomer && (inv.type === 'sale' || inv.invoiceKind === 'sale' || inv.invoiceKind === 'wholesale')) {
-          const hasLinkedVoucher = db.vouchers.some(v => v.type === 'receipt' && isVoucherLinkedToInvoice(v, inv));
+          const linkedVouchers = db.vouchers.filter(v => v.type === 'receipt' && isVoucherLinkedToInvoice(v, inv));
+          const hasLinkedVoucher = linkedVouchers.length > 0;
           if (hasLinkedVoucher) {
-            running += inv.total;
+            const linkedVouchersSum = roundMoney(linkedVouchers.reduce((s, v) => s + (Number(v.amount) || 0), 0));
+            const unvoucheredPaid = Math.max(0, roundMoney((Number(inv.paid) || 0) - linkedVouchersSum));
+            running = roundMoney(running + (inv.total - unvoucheredPaid));
             rows.push({
               date: inv.date,
               desc: `فاتورة بيع رقم ${inv.number}`,
               type: 'sale',
               debit: inv.total,
-              credit: 0,
+              credit: unvoucheredPaid,
               balance: running
             });
           } else {
-            const unpaid = inv.total - inv.paid;
-            running += unpaid;
+            const unpaid = roundMoney(inv.total - inv.paid);
+            running = roundMoney(running + unpaid);
             rows.push({
               date: inv.date,
               desc: `فاتورة بيع رقم ${inv.number}`,
@@ -327,20 +330,23 @@ export const PartiesView: React.FC<PartiesViewProps> = ({
             });
           }
         } else if (!isCustomer && (inv.type === 'purchase' || inv.invoiceKind === 'purchase')) {
-          const hasLinkedVoucher = db.vouchers.some(v => v.type === 'payment' && isVoucherLinkedToInvoice(v, inv));
+          const linkedVouchers = db.vouchers.filter(v => v.type === 'payment' && isVoucherLinkedToInvoice(v, inv));
+          const hasLinkedVoucher = linkedVouchers.length > 0;
           if (hasLinkedVoucher) {
-            running += inv.total;
+            const linkedVouchersSum = roundMoney(linkedVouchers.reduce((s, v) => s + (Number(v.amount) || 0), 0));
+            const unvoucheredPaid = Math.max(0, roundMoney((Number(inv.paid) || 0) - linkedVouchersSum));
+            running = roundMoney(running + (inv.total - unvoucheredPaid));
             rows.push({
               date: inv.date,
               desc: `فاتورة شراء رقم ${inv.number}`,
               type: 'purchase',
-              debit: 0,
+              debit: unvoucheredPaid,
               credit: inv.total,
               balance: running
             });
           } else {
-            const unpaid = inv.total - inv.paid;
-            running += unpaid;
+            const unpaid = roundMoney(inv.total - inv.paid);
+            running = roundMoney(running + unpaid);
             rows.push({
               date: inv.date,
               desc: `فاتورة شراء رقم ${inv.number}`,

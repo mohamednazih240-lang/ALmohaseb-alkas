@@ -34,7 +34,8 @@ import {
   calculateFrozenTreasuryBalance,
   calculateCustomerBalance, 
   calculateSupplierBalance,
-  getProductForBranch
+  getProductForBranch,
+  isBranchMatch
 } from '../services/accountingStorage';
 
 interface DashboardViewProps {
@@ -75,7 +76,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const isTargetBranch = (bId?: string) => {
     if (!targetBranch || targetBranch === 'all') return true;
-    return bId === targetBranch || (!bId && targetBranch === 'br_main');
+    return isBranchMatch(bId, targetBranch);
   };
 
   // 7-day Sales & Purchases chart data (memoized)
@@ -89,7 +90,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       let daySales = 0;
       let dayPurchases = 0;
       for (const inv of db.invoices) {
-        if (inv.date === isoDate && (inv.branchId === targetBranch || (!inv.branchId && targetBranch === 'br_main') || targetBranch === 'all')) {
+        if (
+          inv.date === isoDate &&
+          (!targetBranch || targetBranch === 'all' || isBranchMatch(inv.branchId, targetBranch)) &&
+          inv.invoiceKind !== 'quote' &&
+          (inv.invoiceKind as string) !== 'order' &&
+          inv.invoiceKind !== 'sale_return' &&
+          inv.invoiceKind !== 'purchase_return'
+        ) {
           if (inv.type === 'sale') daySales += inv.total;
           else if (inv.type === 'purchase') dayPurchases += inv.total;
         }
@@ -117,7 +125,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   // Recent invoices for this branch (memoized)
   const recentInvoices = useMemo(() => {
     return db.invoices
-      .filter(inv => isTargetBranch(inv.branchId))
+      .filter(inv => isTargetBranch(inv.branchId) && inv.invoiceKind !== 'quote' && (inv.invoiceKind as string) !== 'order')
       .slice(0, 6);
   }, [db.invoices, targetBranch]);
 
@@ -604,7 +612,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {recentInvoices.map(inv => {
-                const isSale = inv.type === 'sale';
+                const isSaleReturn = inv.invoiceKind === 'sale_return';
+                const isPurchaseReturn = inv.invoiceKind === 'purchase_return';
+                const isSale = !isSaleReturn && !isPurchaseReturn && inv.type === 'sale';
+                const badgeText = isSaleReturn ? 'مرتجع بيع' : isPurchaseReturn ? 'مرتجع شراء' : isSale ? 'بيع' : 'شراء';
+                const badgeClass = (isSaleReturn || isPurchaseReturn)
+                  ? 'bg-amber-100 text-amber-900'
+                  : isSale
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-200 text-slate-800';
                 return (
                   <div
                     key={inv.id}
@@ -616,10 +632,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         <span className="font-mono font-bold text-xs text-slate-900">
                           {inv.number}
                         </span>
-                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                          isSale ? 'bg-slate-900 text-white' : 'bg-slate-200 text-slate-800'
-                        }`}>
-                          {isSale ? 'بيع' : 'شراء'}
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${badgeClass}`}>
+                          {badgeText}
                         </span>
                       </div>
                       <span className="text-[10px] text-slate-500 font-mono">

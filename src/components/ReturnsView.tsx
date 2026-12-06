@@ -19,7 +19,27 @@ import {
   ReturnInvoice,
   Invoice
 } from '../types/accounting';
-import { formatMoney, logAudit, getProductForBranch, updateProductBranchData, calculateCustomerBalance, calculateSupplierBalance, roundQty, markRecordsDeleted } from '../services/accountingStorage';
+import {
+  formatMoney,
+  logAudit,
+  getProductForBranch,
+  updateProductBranchData,
+  calculateCustomerBalance,
+  calculateSupplierBalance,
+  roundQty,
+  roundMoney,
+  markRecordsDeleted,
+  isBranchMatch,
+  isVoucherLinkedToInvoice,
+  isAutoInvoiceVoucher,
+  partitionInvoicePaymentsForAutoPortion,
+  createInvoiceJournal,
+  getDeterministicTreasuryId,
+  getNextUniqueTreasuryNumber,
+  syncInvoiceVouchers,
+  unblockActiveRecordIds
+} from '../services/accountingStorage';
+import { getDeterministicJournalId } from '../services/accountingEngine';
 import { UnifiedInvoicePage } from './UnifiedInvoicePage';
 import { useModalBackHandler } from '../hooks/useModalBackHandler';
 import { useSubmitLock } from '../hooks/useSubmitLock';
@@ -72,7 +92,7 @@ export const ReturnsView: React.FC<ReturnsViewProps> = ({
 
   const isTargetBranch = (bId?: string) => {
     if (branchFilter === 'all') return true;
-    return bId === targetBranchId || (!bId && targetBranchId === 'br_main');
+    return isBranchMatch(bId, targetBranchId);
   };
 
   // Filter returns
@@ -224,14 +244,163 @@ export const ReturnsView: React.FC<ReturnsViewProps> = ({
       if (!ok) return;
 
       const updated = JSON.parse(JSON.stringify(db)) as AccountingDB;
+      const bId = ret.branchId || updated.branches?.[0]?.id || 'br_main';
       const prod = updated.products.find(p => p.id === ret.productId);
       if (prod) {
-        const bId = ret.branchId || 'br_main';
         const bp = getProductForBranch(prod, bId);
         const newQty = roundQty(bp.currentQty + (ret.type === 'sale' ? -ret.qty : ret.qty));
         const prodUpdated = updateProductBranchData(prod, bId, { currentQty: newQty });
         const pIdx = updated.products.findIndex(p => p.id === ret.productId);
         if (pIdx > -1) updated.products[pIdx] = prodUpdated;
+      }
+
+      const retKind = ret.type === 'sale' ? 'sale_return' : 'purchase_return';
+      const origRetInvIdx = (updated.invoices || []).findIndex(
+        i =>
+          (ret.originalInvoiceId && i.id === ret.originalInvoiceId) ||
+          (i.invoiceKind === retKind && String(i.number).trim() === String(ret.number).trim())
+      );
+      const origRetInv = origRetInvIdx > -1 ? updated.invoices[origRetInvIdx] : undefined;
+
+      if (origRetInv && origRetInv.items && origRetInv.items.length > 1) {
+        const itemIdx = origRetInv.items.findIndex(
+          it =>
+            it.productId === ret.productId &&
+            Math.abs((Number(it.qty) || 0) - (Number(ret.qty) || 0)) < 0.001 &&
+            Math.abs((Number(it.total) || 0) - (Number(ret.total) || 0)) < 0.05
+        );
+        const fallbackItemIdx = itemIdx > -1 ? itemIdx : origRetInv.items.findIndex(it => it.productId === ret.productId);
+        const remainingItems = fallbackItemIdx > -1
+          ? origRetInv.items.filter((_, idx) => idx !== fallbackItemIdx)
+          : origRetInv.items;
+
+        if (remainingItems.length > 0) {
+          const newSub = roundMoney(remainingItems.reduce((s, it) => s + (Number(it.total) || 0), 0));
+          const newTotal = roundMoney(Math.max(0, newSub - (origRetInv.discount || 0) + (origRetInv.tax || 0) + (origRetInv.extraIncomeVal || 0)));
+          const wasFullyPaid = (Number(origRetInv.remaining) || 0) <= 0.01 && (Number(origRetInv.paid) || 0) > 0;
+          const newPaid = wasFullyPaid
+            ? newTotal
+            : roundMoney(Math.min(Number(origRetInv.paid) || 0, newTotal));
+          const newRem = roundMoney(Math.max(0, newTotal - newPaid));
+          origRetInv.items = remainingItems;
+          origRetInv.subtotal = newSub;
+          origRetInv.total = newTotal;
+          origRetInv.paid = newPaid;
+          origRetInv.remaining = newRem;
+          origRetInv.status = newRem <= 0.01 && newTotal > 0 ? 'مدفوع' : newPaid > 0 ? 'جزئي' : 'آجل';
+          origRetInv.updatedAt = new Date().toISOString();
+
+          const removedIds: string[] = [ret.id];
+          const remainingQtyForProd = roundQty(
+            remainingItems
+              .filter(it => it.productId === ret.productId)
+              .reduce((s, it) => s + (Number(it.qty) || 0), 0)
+          );
+          updated.stockMovements = (updated.stockMovements || []).filter(sm => {
+            if (sm.sourceId === origRetInv.id && sm.productId === ret.productId) {
+              if (remainingQtyForProd > 0) {
+                sm.qtyChange = ret.type === 'sale' ? remainingQtyForProd : -remainingQtyForProd;
+                return true;
+              }
+              removedIds.push(sm.id);
+              return false;
+            }
+            return true;
+          });
+
+          const priorTrMap = new Map<string, { number: string; createdAt?: string }>();
+          updated.treasury = (updated.treasury || []).filter(tr => {
+            if (tr.sourceId === origRetInv.id || tr.invoiceId === origRetInv.id) {
+              if (tr.id) {
+                priorTrMap.set(tr.id, { number: tr.number || '', createdAt: tr.createdAt });
+                removedIds.push(tr.id);
+              }
+              return false;
+            }
+            return true;
+          });
+
+          const manualInstallmentsPaid = (updated.vouchers || [])
+            .filter(v => isVoucherLinkedToInvoice(v, origRetInv) && !isAutoInvoiceVoucher(v))
+            .reduce((s, v) => s + (Number(v.amount) || 0), 0);
+          const autoPaidPortion = roundMoney(Math.max(0, newPaid - manualInstallmentsPaid));
+          const revivedIds: string[] = [];
+
+          if (autoPaidPortion > 0) {
+            const trDir: 'in' | 'out' = retKind === 'sale_return' ? 'out' : 'in';
+            const activePayments = partitionInvoicePaymentsForAutoPortion(origRetInv, autoPaidPortion);
+            const branchObj = updated.branches?.find(b => isBranchMatch(b.id, bId));
+            activePayments.forEach((pLine, pIdx) => {
+              if (pLine.amount > 0 && pLine.method !== 'آجل') {
+                const detTrId = getDeterministicTreasuryId(retKind, origRetInv.id, pIdx, trDir);
+                revivedIds.push(detTrId);
+                const prevTr = priorTrMap.get(detTrId);
+                const nextTrInfo = (!prevTr?.number || !/^\d+$/.test(String(prevTr.number).trim()))
+                  ? getNextUniqueTreasuryNumber(updated)
+                  : null;
+                updated.treasury.unshift({
+                  id: detTrId,
+                  number: nextTrInfo ? nextTrInfo.number : String(prevTr!.number).trim(),
+                  date: origRetInv.date,
+                  createdAt: prevTr?.createdAt || origRetInv.createdAt || new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  direction: trDir,
+                  amount: pLine.amount,
+                  method: pLine.method,
+                  description: `${retKind === 'sale_return' ? 'صرف استرداد مرتجع مبيعات' : 'استرداد مرتجع مشتريات'} رقم ${origRetInv.number} (${branchObj?.name || 'الفرع الرئيسي'}) - ${origRetInv.partyName} عبر ${pLine.method}`,
+                  sourceType: retKind,
+                  sourceId: origRetInv.id,
+                  invoiceId: origRetInv.id,
+                  refNumber: origRetInv.number,
+                  branchId: origRetInv.branchId || bId,
+                  branchName: origRetInv.branchName || branchObj?.name
+                });
+                if (nextTrInfo) {
+                  updated.settings.nextTreasury = Math.max(updated.settings.nextTreasury || 1, nextTrInfo.nextSeq + 1);
+                }
+              }
+            });
+          }
+
+          const detJrnId = getDeterministicJournalId(retKind, origRetInv.id);
+          const existingJrn = (updated.journals || []).find(j => j.id === detJrnId || j.sourceId === origRetInv.id || j.id === origRetInv.journalEntryId);
+          const invForJournal: Invoice = manualInstallmentsPaid > 0
+            ? {
+                ...origRetInv,
+                paid: autoPaidPortion,
+                remaining: roundMoney(Math.max(0, origRetInv.total - autoPaidPortion)),
+                payments: autoPaidPortion > 0 ? partitionInvoicePaymentsForAutoPortion(origRetInv, autoPaidPortion) : [],
+                paymentMethod: autoPaidPortion <= 0 ? 'آجل' : origRetInv.paymentMethod
+              }
+            : origRetInv;
+          const rebuiltJrn = createInvoiceJournal(updated, invForJournal, existingJrn?.number);
+          rebuiltJrn.id = detJrnId;
+          rebuiltJrn.sourceId = origRetInv.id;
+          rebuiltJrn.updatedAt = new Date().toISOString();
+          origRetInv.journalEntryId = detJrnId;
+          updated.journals = (updated.journals || []).filter(j => j.id !== detJrnId && j.sourceId !== origRetInv.id && j.id !== ret.journalEntryId);
+          updated.journals.unshift(rebuiltJrn);
+          revivedIds.push(detJrnId);
+
+          updated.returns = (updated.returns || []).filter(r => r.id !== ret.id);
+          syncInvoiceVouchers(updated, origRetInv, updated.currentUser?.name);
+          unblockActiveRecordIds(updated, revivedIds);
+          const finalRemoved = removedIds.filter(id => !revivedIds.includes(id));
+          if (finalRemoved.length > 0) {
+            markRecordsDeleted(updated, finalRemoved);
+          }
+
+          if (ret.partyId) {
+            const cust = updated.customers.find(c => c.id === ret.partyId);
+            if (cust) cust.balance = calculateCustomerBalance(updated, cust.id);
+            const supp = updated.suppliers.find(s => s.id === ret.partyId);
+            if (supp) supp.balance = calculateSupplierBalance(updated, supp.id);
+          }
+
+          logAudit(updated, 'حذف بند من مرتجع', `تم حذف بند "${ret.productName}" من المرتجع ${ret.number} وتحديث الإجمالي والمخزون والقيود`);
+          onUpdateDb(updated);
+          return;
+        }
       }
 
       const removedIds: string[] = [ret.id];
@@ -243,7 +412,6 @@ export const ReturnsView: React.FC<ReturnsViewProps> = ({
         if (rm) removedIds.push(sm.id);
         return !rm;
       });
-      const retKind = ret.type === 'sale' ? 'sale_return' : 'purchase_return';
       updated.treasury = (updated.treasury || []).filter(tr => {
         const rm = tr.sourceId === ret.id || (ret.originalInvoiceId && tr.sourceId === ret.originalInvoiceId) || (tr.sourceType === retKind && ret.number && tr.description?.includes(`رقم ${ret.number}`));
         if (rm) removedIds.push(tr.id);
@@ -253,6 +421,11 @@ export const ReturnsView: React.FC<ReturnsViewProps> = ({
         const rm = j.sourceId === ret.id || (ret.originalInvoiceId && j.sourceId === ret.originalInvoiceId) || j.id === ret.journalEntryId;
         if (rm) removedIds.push(j.id);
         return !rm;
+      });
+      updated.vouchers = (updated.vouchers || []).filter(v => {
+        const linked = origRetInv ? isVoucherLinkedToInvoice(v, origRetInv) : (v.referenceNumber && String(v.referenceNumber).trim() === String(ret.number).trim() && isAutoInvoiceVoucher(v));
+        if (linked) removedIds.push(v.id);
+        return !linked;
       });
       updated.returns = (updated.returns || []).filter(r => r.id !== ret.id);
       updated.invoices = (updated.invoices || []).filter(i => {

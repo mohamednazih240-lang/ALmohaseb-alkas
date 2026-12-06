@@ -27,7 +27,8 @@ import {
   getTodayDate,
   deleteInvoiceAndRevert,
   buildProductFifoLedger,
-  normalizeArabicText
+  normalizeArabicText,
+  isBranchMatch
 } from '../services/accountingStorage';
 import {
   UniversalPrintModal,
@@ -78,7 +79,7 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
 
   const isTargetBranch = (bId?: string) => {
     if (selectedBranchId === 'all') return true;
-    return bId === selectedBranchId || (!bId && selectedBranchId === 'br_main');
+    return isBranchMatch(bId, selectedBranchId);
   };
 
   // Helper date filter

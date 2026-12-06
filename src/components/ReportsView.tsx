@@ -30,7 +30,8 @@ import {
   getProductForBranch,
   buildProductFifoLedger,
   isVoucherLinkedToInvoice,
-  isBranchMatch
+  isBranchMatch,
+  roundMoney
 } from '../services/accountingStorage';
 import {
   UniversalPrintModal,
@@ -96,13 +97,31 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ db, activeBranchId, on
   const summary = useMemo(() => calculateFinancialSummary(db, branchParam), [db, branchParam]);
   const fifoLedger = useMemo(() => buildProductFifoLedger(db, branchParam), [db, branchParam]);
 
-  // Filtered sales and purchases (memoized)
+  // Filtered sales and purchases (memoized, strictly excluding quotes, orders, and return invoices)
   const filteredSales = useMemo(
-    () => db.invoices.filter(i => i.type === 'sale' && isTargetBranch(i.branchId)),
+    () =>
+      db.invoices.filter(
+        i =>
+          (i.type === 'sale' || i.invoiceKind === 'sale' || i.invoiceKind === 'wholesale') &&
+          i.invoiceKind !== 'quote' &&
+          (i.invoiceKind as string) !== 'order' &&
+          i.invoiceKind !== 'sale_return' &&
+          i.invoiceKind !== 'purchase_return' &&
+          isTargetBranch(i.branchId)
+      ),
     [db.invoices, selectedBranchId]
   );
   const filteredPurchases = useMemo(
-    () => db.invoices.filter(i => i.type === 'purchase' && isTargetBranch(i.branchId)),
+    () =>
+      db.invoices.filter(
+        i =>
+          (i.type === 'purchase' || i.invoiceKind === 'purchase') &&
+          i.invoiceKind !== 'quote' &&
+          (i.invoiceKind as string) !== 'order' &&
+          i.invoiceKind !== 'sale_return' &&
+          i.invoiceKind !== 'purchase_return' &&
+          isTargetBranch(i.branchId)
+      ),
     [db.invoices, selectedBranchId]
   );
 
@@ -205,14 +224,17 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ db, activeBranchId, on
       )
       .forEach(inv => {
         if (isCustomer && (inv.type === 'sale' || inv.invoiceKind === 'sale' || inv.invoiceKind === 'wholesale')) {
-          const hasLinkedVoucher = db.vouchers.some(v => v.type === 'receipt' && isVoucherLinkedToInvoice(v, inv));
+          const linkedVouchers = db.vouchers.filter(v => v.type === 'receipt' && isVoucherLinkedToInvoice(v, inv));
+          const hasLinkedVoucher = linkedVouchers.length > 0;
           if (hasLinkedVoucher) {
+            const linkedVouchersSum = roundMoney(linkedVouchers.reduce((s, v) => s + (Number(v.amount) || 0), 0));
+            const unvoucheredPaid = Math.max(0, roundMoney((Number(inv.paid) || 0) - linkedVouchersSum));
             rawEvents.push({
               date: inv.date,
               desc: `فاتورة بيع رقم ${inv.number}`,
               debit: inv.total,
-              credit: 0,
-              delta: inv.total
+              credit: unvoucheredPaid,
+              delta: roundMoney(inv.total - unvoucheredPaid)
             });
           } else {
             rawEvents.push({
@@ -220,18 +242,21 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ db, activeBranchId, on
               desc: `فاتورة بيع رقم ${inv.number}`,
               debit: inv.total,
               credit: inv.paid,
-              delta: inv.total - inv.paid
+              delta: roundMoney(inv.total - inv.paid)
             });
           }
         } else if (!isCustomer && (inv.type === 'purchase' || inv.invoiceKind === 'purchase')) {
-          const hasLinkedVoucher = db.vouchers.some(v => v.type === 'payment' && isVoucherLinkedToInvoice(v, inv));
+          const linkedVouchers = db.vouchers.filter(v => v.type === 'payment' && isVoucherLinkedToInvoice(v, inv));
+          const hasLinkedVoucher = linkedVouchers.length > 0;
           if (hasLinkedVoucher) {
+            const linkedVouchersSum = roundMoney(linkedVouchers.reduce((s, v) => s + (Number(v.amount) || 0), 0));
+            const unvoucheredPaid = Math.max(0, roundMoney((Number(inv.paid) || 0) - linkedVouchersSum));
             rawEvents.push({
               date: inv.date,
               desc: `فاتورة شراء رقم ${inv.number}`,
-              debit: 0,
+              debit: unvoucheredPaid,
               credit: inv.total,
-              delta: inv.total
+              delta: roundMoney(inv.total - unvoucheredPaid)
             });
           } else {
             rawEvents.push({
@@ -239,7 +264,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ db, activeBranchId, on
               desc: `فاتورة شراء رقم ${inv.number}`,
               debit: inv.paid,
               credit: inv.total,
-              delta: inv.total - inv.paid
+              delta: roundMoney(inv.total - inv.paid)
             });
           }
         }

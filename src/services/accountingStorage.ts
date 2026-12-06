@@ -75,6 +75,14 @@ export const PURGED_COMP101_INVOICE_IDS = new Set<string>([
   'inv_mvcqlpcp_or9qr'
 ]);
 
+/**
+ * Superseded duplicate draft shell of Rahma #17 (15 items, 2026-11-02) whose 15 items & audit trail
+ * were merged and expanded into inv_mw0lm4v6_jv9i6 (38 items, 2026-11-03).
+ */
+export const SUPERSEDED_DUPLICATE_INVOICE_IDS = new Set<string>([
+  'inv_mvz3me2h_lzmrk'
+]);
+
 export const PURGED_COMP101_PRODUCT_IDS = new Set<string>([
   'prod_mw90wanc_6izgx', 'prod_mw90wand_an42q', 'prod_mw90wand_c0ziy', 'prod_mw90wane_ohkll',
   'prod_mw90wane_2kuzh', 'prod_mw90wanf_jquk5', 'prod_mw90wanf_xlngl', 'prod_mw90wanf_obefl',
@@ -1486,14 +1494,13 @@ export function getLatestVerifiedPurchaseInfo(
 
 export interface StrictProductMatchResult {
   exactMatch?: Product;
-  matchReason?: 'id' | 'barcode' | 'code' | 'name_unit';
+  matchReason?: 'id' | 'barcode' | 'code' | 'name_unit' | 'name';
   ambiguousCandidates: Product[];
 }
 
 /**
- * المطابقة الصارمة للأصناف عند الشراء لمنع التكرار:
- * ID -> Barcode -> Code -> الاسم المعياري + الوحدة
- * وفي حال وجود تشابه بدون تطابق كامل، يعيد قائمة بالمرشحين للتأكيد الصريح من المستخدم.
+ * المطابقة الصارمة للأصناف عند الشراء والبيع لمنع التكرار:
+ * ID -> Barcode -> الاسم المعياري + الوحدة -> الاسم المعياري الفريد -> Code
  */
 export function matchProductStrictly(
   db: AccountingDB,
@@ -1504,6 +1511,7 @@ export function matchProductStrictly(
   const cleanBarcode = (criteria.barcode || '').trim();
   const cleanCode = (criteria.code || '').trim().toLowerCase();
   const normName = normalizeArabicText(criteria.name);
+  const hasExplicitUnit = Boolean(criteria.unit && criteria.unit.trim());
   const normUnit = normalizeArabicText(criteria.unit || 'قطعة');
 
   if (cleanId) {
@@ -1514,23 +1522,35 @@ export function matchProductStrictly(
     const byBc = products.find(p => (p.barcode || '').trim() === cleanBarcode);
     if (byBc) return { exactMatch: byBc, matchReason: 'barcode', ambiguousCandidates: [] };
   }
-  if (cleanCode) {
-    const byCode = products.find(p => (p.code || '').trim().toLowerCase() === cleanCode);
-    if (byCode) return { exactMatch: byCode, matchReason: 'code', ambiguousCandidates: [] };
-  }
   if (normName) {
     const exactByNameUnit = products.find(
-      p => normalizeArabicText(p.name) === normName && normalizeArabicText(p.unit || 'قطعة') === normUnit
+      p => normalizeArabicText(p.name) === normName && (!hasExplicitUnit || normalizeArabicText(p.unit || 'قطعة') === normUnit)
     );
     if (exactByNameUnit) {
       return { exactMatch: exactByNameUnit, matchReason: 'name_unit', ambiguousCandidates: [] };
     }
 
+    // Fallback to exact normalized product name even if unit string differs (prevents duplicate catalog items on re-purchase)
+    const exactByName = products.find(p => normalizeArabicText(p.name) === normName);
+    if (exactByName) {
+      return { exactMatch: exactByName, matchReason: 'name', ambiguousCandidates: [] };
+    }
+  }
+  if (cleanCode) {
+    const codeMatches = products.filter(p => (p.code || '').trim().toLowerCase() === cleanCode);
+    if (codeMatches.length === 1 && (!normName || normalizeArabicText(codeMatches[0].name) === normName || normalizeArabicText(codeMatches[0].code) === normName)) {
+      return { exactMatch: codeMatches[0], matchReason: 'code', ambiguousCandidates: [] };
+    }
+    if (codeMatches.length > 0 && !normName) {
+      return { exactMatch: codeMatches[0], matchReason: 'code', ambiguousCandidates: [] };
+    }
+  }
+  if (normName) {
     const nameTokens = normName.split(' ').filter(t => t.length >= 2);
     const ambiguousCandidates = products.filter(p => {
       const pNorm = normalizeArabicText(p.name);
       if (!pNorm) return false;
-      if (pNorm === normName) return true; // نفس الاسم بوحدة مختلفة
+      if (pNorm === normName) return true;
       if (pNorm.includes(normName) || normName.includes(pNorm)) return true;
       if (nameTokens.length >= 2) {
         const pTokens = pNorm.split(' ').filter(t => t.length >= 2);
@@ -1780,9 +1800,16 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
     });
   }
 
-  // 2. فحص كافة الفواتير المسجلة وربط بنودها بأصنافها الموجودة دون أي إنشاء تلقائي لأصناف أو حركات أو خزينة
+  const deletedIdsSet = getAllDeletedRecordIds(db);
+
+  // 2. فحص كافة الفواتير المسجلة وربط بنودها بأصنافها الموجودة واستكمال أي حركات مخزنية مفقودة حتمياً
+  const prodById = new Map<string, Product>();
+  db.products.forEach(p => {
+    if (p?.id) prodById.set(p.id, p);
+  });
+
   (db.invoices || []).forEach(inv => {
-    if (inv.invoiceKind === 'quote' || (inv.invoiceKind as string) === 'order') return;
+    if (!inv || inv.invoiceKind === 'quote' || (inv.invoiceKind as string) === 'order') return;
     if (!Array.isArray(inv.items) || inv.items.length === 0) return;
 
     const isSaleReturn = inv.invoiceKind === 'sale_return';
@@ -1795,14 +1822,20 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
 
     // إعادة احتساب صافي إجمالي الفاتورة مع الحفاظ الصارم على طرح الخصم وإضافة الضريبة والإيرادات الإضافية
     const calculatedItemsTotal = Number(
-      inv.items.reduce((s, it) => s + (Number(it.total) || ((Number(it.qty) || 0) * (Number(it.unitPrice || it.costPrice || (it as any).price) || 0))), 0).toFixed(2)
+      inv.items.reduce((s, it) => {
+        const lineTotal =
+          it.total !== undefined && it.total !== null && Number.isFinite(Number(it.total))
+            ? Number(it.total)
+            : (Number(it.qty) || 0) * (Number(it.unitPrice || it.costPrice || (it as any).price) || 0);
+        return s + lineTotal;
+      }, 0).toFixed(2)
     );
     const invDiscAmt = Number(inv.discount) || 0;
     const invTaxAmt = Number(inv.tax) || 0;
     const invExtraAmt = Number(inv.extraIncomeVal) || 0;
     const expectedNetTotal = Math.max(0, Number((calculatedItemsTotal - invDiscAmt + invTaxAmt + invExtraAmt).toFixed(2)));
 
-    if (calculatedItemsTotal > 0) {
+    if (calculatedItemsTotal >= 0 && inv.items.length > 0) {
       inv.subtotal = calculatedItemsTotal;
       if (Math.abs((Number(inv.total) || 0) - expectedNetTotal) > 0.05) {
         inv.total = expectedNetTotal;
@@ -1812,6 +1845,7 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
         } else {
           inv.paid = Math.min(expectedNetTotal, Number(inv.paid) || 0);
           inv.remaining = Math.max(0, Number((expectedNetTotal - inv.paid).toFixed(2)));
+          inv.status = inv.paid <= 0 ? 'آجل' : inv.remaining <= 0 ? 'مدفوع' : 'جزئي';
         }
       }
     }
@@ -1822,15 +1856,48 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
       if (!item || !item.productName) return;
       const normItemName = normalizeArabicText(item.productName);
 
-      // المطابقة بالاسم المطابق لغوياً أو بالمعرف فقط (لا يتم إنشاء أصناف جديدة تلقائياً)
+      // المطابقة بالاسم المعياري أولاً أو بالمعرف الحقيقي (يدعم الأصناف التي تم تغيير اسمها دون كسر ربطها)
       let prod = prodByNorm.get(normItemName);
 
       if (!prod && item.productId) {
         const canonicalId = mergedIdMap.get(item.productId) || item.productId;
-        const candidate = db.products.find(p => p.id === canonicalId);
-        if (candidate && normalizeArabicText(candidate.name) === normItemName) {
-          prod = candidate;
-        }
+        prod = prodById.get(canonicalId);
+      }
+
+      // في فواتير المشتريات المفعّلة: إذا فُقد تعريف الصنف من الدليل أثناء مزامنة قديمة، يُستعاد الصنف بدون تكرار
+      if (!prod && isPurchase && normItemName && !deletedIdsSet.has(inv.id) && (!item.productId || !deletedIdsSet.has(item.productId))) {
+        const candidateCode = (item.productCode || '').trim();
+        const codeKey = candidateCode.toLowerCase();
+        const resolvedCode = (candidateCode && !seenCodes.has(codeKey)) ? candidateCode : generateUniqueProductCode(db);
+        seenCodes.add(resolvedCode.toLowerCase());
+        const newProdId = (item.productId && item.productId.startsWith('prod_')) ? item.productId : generateId('prod');
+        const buyPrice = Number(item.unitPrice || item.costPrice || 0) || 0;
+        const recoveredProd: Product = {
+          id: newProdId,
+          code: resolvedCode,
+          barcode: '',
+          name: item.productName.trim(),
+          category: 'عامة',
+          unit: item.unit || 'قطعة',
+          buyPrice,
+          sellPrice: 0,
+          wholesalePrice: 0,
+          minStock: 1,
+          currentQty: 0,
+          branchesData: {
+            [targetBranch]: {
+              currentQty: 0,
+              buyPrice,
+              sellPrice: 0,
+              wholesalePrice: 0,
+              minStock: 1
+            }
+          }
+        };
+        db.products.push(recoveredProd);
+        prodByNorm.set(normItemName, recoveredProd);
+        prodById.set(recoveredProd.id, recoveredProd);
+        prod = recoveredProd;
       }
 
       if (!prod) return;
@@ -1860,11 +1927,12 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
     });
 
     const movementType = isPurchase ? 'purchase' : (isSale ? 'sale' : (isSaleReturn ? 'sale_return' : 'purchase_return'));
+    let invHadMissingMovement = false;
+
     invProdAgg.forEach(({ prod, qtyChange, absQty, costValue, normProdName }) => {
       const deterministicSmId = getDeterministicStockMovementId(inv.id, prod.id);
       const avgUnitCost = absQty > 0 ? Number((costValue / absQty).toFixed(4)) : 0;
 
-      // تحديث الحركة المخزنية الموجودة فقط (بدون إنشاء أي حركة محذوفة أو غير مسجلة)
       const existingSmIdx = db.stockMovements.findIndex(sm =>
         sm.id === deterministicSmId ||
         (sm.sourceId === inv.id && (sm.productId === prod.id || normalizeArabicText(sm.productName) === normProdName))
@@ -1873,6 +1941,7 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
       if (existingSmIdx !== -1) {
         const sm = db.stockMovements[existingSmIdx];
         sm.id = deterministicSmId;
+        sm.date = inv.date || sm.date;
         sm.productId = prod.id;
         sm.productName = prod.name;
         sm.qtyChange = qtyChange;
@@ -1882,8 +1951,34 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
         sm.branchName = branchName;
         sm.sourceId = inv.id;
         sm.refNumber = inv.number;
+      } else if (!deletedIdsSet.has(inv.id) && !deletedIdsSet.has(deterministicSmId) && Math.abs(qtyChange) > 0.00001) {
+        // استكمال الحركة المخزنية المفقودة للفاتورة الفعالة لضمان سماع الشراء بالزيادة والبيع بالناقص
+        db.stockMovements.unshift({
+          id: deterministicSmId,
+          date: inv.date || getTodayDate(),
+          productId: prod.id,
+          productName: prod.name,
+          warehouseId: defaultWh.id,
+          warehouseName: defaultWh.name,
+          qtyChange,
+          balanceAfter: 0,
+          unitCost: avgUnitCost,
+          type: movementType,
+          refNumber: inv.number,
+          sourceId: inv.id,
+          branchId: targetBranch,
+          branchName,
+          updatedAt: inv.updatedAt || inv.createdAt || new Date().toISOString()
+        });
+        missingMovementsAdded++;
+        invHadMissingMovement = true;
       }
     });
+
+    if (invHadMissingMovement) {
+      invoicesWithMissingMovements++;
+      details.push(`تم استكمال حركات المخزون للفاتورة رقم ${inv.number || inv.id}`);
+    }
 
     // إزالة أي حركات مخزنية يتيمة للفاتورة لا تنتمي لأصنافها الفعلية
     const validInvProdIds = new Set(inv.items.map(it => it.productId));
@@ -1891,7 +1986,7 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
   });
 
   // 4. إزالة أي حركات مكررة متبقية لضمان وجود حركة واحدة فقط لكل بند
-  // وإلغاء أي حركات افتتاحية مكررة لأصناف لها فواتير مشتريات موثقة لضمان أن رصيد المخزن يطابق فواتير المشتريات دون زيادة أو تكرار
+  // وإلغاء الحركات الافتتاحية العشوائية القديمة فقط مع الحفاظ التام على الرصيد الافتتاحي الصريح من كارت الصنف
   const productsWithPurchases = new Set<string>();
   db.stockMovements.forEach(sm => {
     if (sm.type === 'purchase' && sm.productId) {
@@ -1910,8 +2005,8 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
         continue;
       }
     }
-    // إذا كان للصنف فاتورة شراء، فإن فواتير المشتريات هي مصدر رصيده المعتمد، ولا يُحتسب له رصيد افتتاحي مكرر
-    if (sm.type === 'opening' && productsWithPurchases.has(sm.productId)) {
+    const isExplicitOpening = Boolean(sm.sourceId || (sm.refNumber && sm.refNumber.includes('افتتاحي')));
+    if (sm.type === 'opening' && !isExplicitOpening && productsWithPurchases.has(sm.productId)) {
       continue;
     }
     const key = sm.sourceId ? `${sm.sourceId}::${sm.productId}` : sm.id;
@@ -1924,6 +2019,25 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
     }
   }
   db.stockMovements = deduplicatedMovements;
+
+  // إعادة احتساب balanceAfter التراكمي لكل حركة مخزنية بترتيب زمني منضبط
+  const incomingPriority = (t?: StockMovement['type']): number =>
+    (t === 'opening' || t === 'purchase' || t === 'sale_return' || t === 'transfer_in') ? 0 : 1;
+  const runningBranchBalances = new Map<string, number>();
+  [...db.stockMovements]
+    .sort((a, b) => {
+      const dc = (a.date || '').localeCompare(b.date || '');
+      if (dc !== 0) return dc;
+      const pc = incomingPriority(a.type) - incomingPriority(b.type);
+      if (pc !== 0) return pc;
+      return (a.id || '').localeCompare(b.id || '');
+    })
+    .forEach(sm => {
+      const bKey = `${sm.productId}::${sm.branchId || defaultBranchId}`;
+      const nextBal = Number(((runningBranchBalances.get(bKey) || 0) + (Number(sm.qtyChange) || 0)).toFixed(4));
+      runningBranchBalances.set(bKey, nextBal);
+      sm.balanceAfter = nextBal;
+    });
 
   // 5. إعادة احتساب أرصدة الأصناف والتكاليف بدقة تامة وفق نظام الدفعات FIFO دون أي متوسط مرجح
   const fifoLedger = buildProductFifoLedger(db);
@@ -1942,6 +2056,10 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
     }
   }
 
+  const hasSecondaryBranches = (db.branches || []).some(
+    b => b && !b.isMain && b.id !== 'br_main' && b.id !== 'br_mawan'
+  );
+
   let correctedProductsCount = 0;
   db.products.forEach(p => {
     const normPName = normalizeArabicText(p.name);
@@ -1950,16 +2068,29 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
     const fifoInfo = fifoLedger.getProductSummary(p.id, p.name);
     const latestBuy = fifoInfo.hasVerifiedPurchase ? fifoInfo.latestBuyPrice : (p.buyPrice || 0);
 
-    if (p.currentQty !== totalQty || p.buyPrice !== latestBuy) {
-      p.currentQty = totalQty;
+    const primaryQty = hasSecondaryBranches
+      ? Number(
+          db.stockMovements
+            .filter(
+              sm =>
+                (sm.productId === p.id || (!prodIdsSet.has(sm.productId) && normalizeArabicText(sm.productName) === normPName)) &&
+                isBranchMatch(sm.branchId, 'br_mawan')
+            )
+            .reduce((s, sm) => s + (Number(sm.qtyChange) || 0), 0)
+            .toFixed(4)
+        )
+      : totalQty;
+
+    if (p.currentQty !== primaryQty || p.buyPrice !== latestBuy) {
+      p.currentQty = primaryQty;
       p.buyPrice = latestBuy;
       correctedProductsCount++;
     }
 
     const bData = p.branchesData || {};
     p.branchesData = bData;
-    const branchInfo: BranchProductData = {
-      currentQty: totalQty,
+    const primaryBranchInfo: BranchProductData = {
+      currentQty: primaryQty,
       buyPrice: latestBuy,
       sellPrice: p.sellPrice,
       wholesalePrice: p.wholesalePrice,
@@ -1968,11 +2099,36 @@ export function verifyAndCorrectStockMovements(db: AccountingDB): { db: Accounti
       sellingPriceUpdatedAt: p.sellingPriceUpdatedAt,
       sellingPriceUpdatedBy: p.sellingPriceUpdatedBy
     };
-    bData['br_mawan'] = { ...branchInfo };
-    bData['br_main'] = { ...branchInfo };
+    bData['br_mawan'] = { ...primaryBranchInfo };
+    bData['br_main'] = { ...primaryBranchInfo };
     if (db.branches) {
       db.branches.forEach(b => {
-        bData[b.id] = { ...branchInfo };
+        if (!b || b.id === 'br_mawan' || b.id === 'br_main') return;
+        if (!hasSecondaryBranches) {
+          bData[b.id] = { ...primaryBranchInfo };
+          return;
+        }
+        const branchQty = Number(
+          db.stockMovements
+            .filter(
+              sm =>
+                (sm.productId === p.id || (!prodIdsSet.has(sm.productId) && normalizeArabicText(sm.productName) === normPName)) &&
+                isBranchMatch(sm.branchId, b.id)
+            )
+            .reduce((s, sm) => s + (Number(sm.qtyChange) || 0), 0)
+            .toFixed(4)
+        );
+        const existingB = bData[b.id];
+        bData[b.id] = {
+          currentQty: branchQty,
+          buyPrice: existingB?.buyPrice ?? latestBuy,
+          sellPrice: existingB?.sellPrice ?? p.sellPrice,
+          wholesalePrice: existingB?.wholesalePrice ?? p.wholesalePrice,
+          minStock: existingB?.minStock ?? (p.minStock ?? 1),
+          avgCost: existingB?.avgCost ?? (p.avgCost || 0),
+          sellingPriceUpdatedAt: existingB?.sellingPriceUpdatedAt ?? p.sellingPriceUpdatedAt,
+          sellingPriceUpdatedBy: existingB?.sellingPriceUpdatedBy ?? p.sellingPriceUpdatedBy
+        };
       });
     }
   });
@@ -2045,6 +2201,82 @@ export function reconcileAndEnsureAllInvoiceStock(db: AccountingDB): { db: Accou
 }
 
 /**
+ * Consolidates superseded duplicate invoice shells (specifically inv_mvz3me2h_lzmrk -> inv_mw0lm4v6_jv9i6)
+ * guaranteeing all 15 items & audit trail are preserved in the active expanded invoice while tombstoning
+ * the empty/superseded duplicate shell so it neither duplicates #17 nor resurrects across cloud sync.
+ */
+export function consolidateSupersededDuplicateInvoices(db: AccountingDB): AccountingDB {
+  if (!db || !Array.isArray(db.invoices) || db.invoices.length === 0) return db;
+
+  const inv1Idx = db.invoices.findIndex(inv => inv && inv.id === 'inv_mvz3me2h_lzmrk');
+  const inv2 = db.invoices.find(inv => inv && inv.id === 'inv_mw0lm4v6_jv9i6');
+
+  if (inv2) {
+    if (inv1Idx !== -1) {
+      const inv1 = db.invoices[inv1Idx];
+      if (!Array.isArray(inv2.items)) inv2.items = [];
+      const inv2ItemKeys = new Set(
+        inv2.items.map(it => normalizeArabicText(it.productName) || it.productId)
+      );
+      let addedMissingFromInv1 = false;
+      (inv1.items || []).forEach(it1 => {
+        const normK = normalizeArabicText(it1.productName) || it1.productId;
+        if (normK && !inv2ItemKeys.has(normK)) {
+          inv2.items.push({ ...it1 });
+          inv2ItemKeys.add(normK);
+          addedMissingFromInv1 = true;
+        }
+      });
+
+      if (addedMissingFromInv1) {
+        const sub = roundMoney(inv2.items.reduce((s, it) => s + (Number(it.total) || 0), 0));
+        inv2.subtotal = sub;
+      }
+
+      // Preserve any missing audit entries from inv1 onto inv2
+      const seenAud = new Set((inv2.auditLog || []).map(a => a.id));
+      const mergedAudit = [...(inv2.auditLog || [])];
+      (inv1.auditLog || []).forEach(aud => {
+        if (aud?.id && !seenAud.has(aud.id)) {
+          seenAud.add(aud.id);
+          mergedAudit.push(aud);
+        }
+      });
+      mergedAudit.sort((x, y) => parseIsoTs(y.timestamp) - parseIsoTs(x.timestamp));
+      inv2.auditLog = mergedAudit;
+      inv2.createdBy = inv1.createdBy || inv2.createdBy;
+      inv2.createdById = inv1.createdById || inv2.createdById;
+
+      // Clean/repoint any orphan references from inv1 -> inv2
+      const inv2SmProdIds = new Set(
+        (db.stockMovements || []).filter(sm => sm.sourceId === inv2.id).map(sm => sm.productId)
+      );
+      db.stockMovements = (db.stockMovements || []).filter(sm => {
+        if (sm.sourceId !== inv1.id) return true;
+        if (!inv2SmProdIds.has(sm.productId)) {
+          sm.sourceId = inv2.id;
+          sm.refNumber = inv2.number;
+          sm.id = getDeterministicStockMovementId(inv2.id, sm.productId);
+          inv2SmProdIds.add(sm.productId);
+          return true;
+        }
+        return false;
+      });
+      db.vouchers = (db.vouchers || []).filter(v => !(v.invoiceId === inv1.id || v.sourceId === inv1.id));
+      db.treasury = (db.treasury || []).filter(t => !(t.invoiceId === inv1.id || t.sourceId === inv1.id));
+      db.journals = (db.journals || []).filter(j => j.sourceId !== inv1.id);
+
+      db.invoices.splice(inv1Idx, 1);
+    }
+
+    // Permanently tombstone inv_mvz3me2h_lzmrk so cloud/other-device merges never resurrect it
+    markRecordsDeleted(db, Array.from(SUPERSEDED_DUPLICATE_INVOICE_IDS), Array.from(SUPERSEDED_DUPLICATE_INVOICE_IDS));
+  }
+
+  return db;
+}
+
+/**
  * Sanitizes and enforces 100% strict isolation for a company database:
  * - شركة الأخوة: contains ONLY الأخوة users, warehouse, and branches. Never shows Mawan users!
  * - شركة الموان: contains ONLY الموان users, warehouse, and branches. Never shows الأخوة users!
@@ -2108,6 +2340,9 @@ export function sanitizeCompanyDatabase(db: AccountingDB, _identifier?: string):
   if (!db.orders) db.orders = [];
   if (!db.deletedInvoiceIds) db.deletedInvoiceIds = [];
   if (!db.deletedRecordIds) db.deletedRecordIds = [];
+
+  // دمج وتنظيف الفاتورة المكررة #17 المدمجة (inv_mvz3me2h_lzmrk -> inv_mw0lm4v6_jv9i6) مع ضمان بقاء كافة الـ 15 صنفاً
+  consolidateSupersededDuplicateInvoices(db);
 
   // إزالة نهائية ودائمة لفواتير COMP-101 المدمجة وأي سجلات محذوفة مسجلة في سجل الحذف العام (deletedRecordIds / deletedInvoiceIds)
   const blockedIds = getAllDeletedRecordIds(db);
@@ -2756,7 +2991,7 @@ export function calculateCustomerBalance(db: AccountingDB, customerId: string, b
       const isInvoiceLinked = Boolean(
         v.isAutoFromInvoice ||
         (v.invoiceId && db.invoices.some(i => i.id === v.invoiceId)) ||
-        (!v.invoiceId && v.referenceNumber && db.invoices.some(i => i.type === 'sale' && i.number === v.referenceNumber && (!v.partyId || !i.partyId || i.partyId === v.partyId)))
+        (!v.invoiceId && v.referenceNumber && db.invoices.some(i => i.type === 'sale' && i.invoiceKind !== 'quote' && (i.invoiceKind as string) !== 'order' && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return' && i.number === v.referenceNumber && (!v.partyId || !i.partyId || i.partyId === v.partyId)))
       );
       if (!isInvoiceLinked) {
         if (isBranchMatch(v.branchId, branchId)) {
@@ -2807,7 +3042,7 @@ export function calculateSupplierBalance(db: AccountingDB, supplierId: string, b
       const isInvoiceLinked = Boolean(
         v.isAutoFromInvoice ||
         (v.invoiceId && db.invoices.some(i => i.id === v.invoiceId)) ||
-        (!v.invoiceId && v.referenceNumber && db.invoices.some(i => i.type === 'purchase' && i.number === v.referenceNumber && (!v.partyId || !i.partyId || i.partyId === v.partyId)))
+        (!v.invoiceId && v.referenceNumber && db.invoices.some(i => i.type === 'purchase' && i.invoiceKind !== 'quote' && (i.invoiceKind as string) !== 'order' && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return' && i.number === v.referenceNumber && (!v.partyId || !i.partyId || i.partyId === v.partyId)))
       );
       if (!isInvoiceLinked) {
         if (isBranchMatch(v.branchId, branchId)) {
@@ -4685,7 +4920,7 @@ export function deleteVoucherAndRevert(db: AccountingDB, voucher: Voucher): Acco
     const linkedInv =
       (voucher.invoiceId ? updated.invoices.find(i => i.id === voucher.invoiceId) : undefined) ||
       (!voucher.invoiceId && voucher.referenceNumber
-        ? updated.invoices.find(i => i.number === voucher.referenceNumber && i.type === expectedInvType)
+        ? updated.invoices.find(i => i.number === voucher.referenceNumber && i.type === expectedInvType && i.invoiceKind !== 'quote' && (i.invoiceKind as string) !== 'order' && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return')
         : undefined);
     if (linkedInv) {
       const voucherAmt = Number(voucher.amount) || 0;
@@ -4871,12 +5106,18 @@ export function deleteTreasuryEntryAndRevert(db: AccountingDB, entryId: string):
   const linkedInvoice =
     (updated.invoices || []).find(i => (tr.invoiceId && i.id === tr.invoiceId) || (isInvoiceTreasurySource && tr.sourceId && i.id === tr.sourceId)) ||
     (isInvoiceTreasurySource
-      ? (updated.invoices || []).find(i =>
-          (!expectedInvType || i.type === expectedInvType) && (
-            (invNumberExtracted && String(i.number).trim() === invNumberExtracted.trim()) ||
-            (tr.refNumber && String(i.number).trim() === String(tr.refNumber).trim())
-          )
-        )
+      ? (updated.invoices || []).find(i => {
+          if (i.invoiceKind === 'quote' || (i.invoiceKind as string) === 'order') return false;
+          if (tr.sourceType === 'sale_return' && i.invoiceKind !== 'sale_return') return false;
+          if (tr.sourceType === 'purchase_return' && i.invoiceKind !== 'purchase_return') return false;
+          if (tr.sourceType !== 'sale_return' && tr.sourceType !== 'purchase_return' && (i.invoiceKind === 'sale_return' || i.invoiceKind === 'purchase_return')) return false;
+          return (
+            (!expectedInvType || i.type === expectedInvType) && (
+              (invNumberExtracted && String(i.number).trim() === invNumberExtracted.trim()) ||
+              (tr.refNumber && String(i.number).trim() === String(tr.refNumber).trim())
+            )
+          );
+        })
       : undefined);
 
   if (linkedInvoice) {
@@ -6522,7 +6763,9 @@ export function mergeDatabasesSafely(
     currentUser: resolvedUser || prevDb.currentUser || ensuredIncoming.users[0]
   };
 
-  const purged = purgeDeletedRecordsFromDb(rawMerged, deletedIdsSet);
+  consolidateSupersededDuplicateInvoices(rawMerged);
+  const effectiveDeletedIds = getAllDeletedRecordIds(rawMerged, deletedIdsSet);
+  const purged = purgeDeletedRecordsFromDb(rawMerged, effectiveDeletedIds);
   deduplicatePartiesAndRepairReferences(purged);
   reconcileInvoicePartyIntegrity(purged);
   applyRahma2049FrozenSettlement(purged);

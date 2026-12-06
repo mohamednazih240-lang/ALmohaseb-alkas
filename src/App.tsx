@@ -528,6 +528,7 @@ export default function App() {
               (cloudDb.expenses?.length || 0) !== (prevDb.expenses?.length || 0) ||
               (cloudDb.revenues?.length || 0) !== (prevDb.revenues?.length || 0) ||
               (cloudDb.returns?.length || 0) !== (prevDb.returns?.length || 0) ||
+              (cloudDb.stockMovements?.length || 0) !== (prevDb.stockMovements?.length || 0) ||
               (cloudDb.products?.length || 0) !== (prevDb.products?.length || 0) ||
               (cloudDb.deletedRecordIds?.length || 0) !== (prevDb.deletedRecordIds?.length || 0) ||
               (cloudDb.deletedInvoiceIds?.length || 0) !== (prevDb.deletedInvoiceIds?.length || 0);

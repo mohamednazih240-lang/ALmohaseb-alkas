@@ -87,7 +87,8 @@ import {
   unblockActiveRecordIds,
   markRecordsDeleted,
   isGenericCashPartyName,
-  resolvePartyForRecord
+  resolvePartyForRecord,
+  isBranchMatch
 } from '../services/accountingStorage';
 import { validateDbTransactionIntegrity, getDeterministicJournalId } from '../services/accountingEngine';
 import { useSubmitLock } from '../hooks/useSubmitLock';
@@ -141,6 +142,9 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
   onClose,
   activeBranchId
 }) => {
+  const latestDbRef = useRef<AccountingDB>(db);
+  latestDbRef.current = db;
+
   const mainBranch = (db.branches || []).find(b => b.isMain) || (db.branches || [])[0];
   const invoiceBranchId = editingInvoice?.branchId || editingQuote?.branchId || activeBranchId || db.currentUser?.branchId || mainBranch?.id || 'br_main';
   const invoiceBranch = (db.branches || []).find(b => b.id === invoiceBranchId) || mainBranch || { id: 'br_main', name: db.settings.mainBranchName || 'الفرع الرئيسي' };
@@ -1162,9 +1166,11 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         rapidItemTaxType === 'percent' ? (baseTotal * rawTax) / 100 : rawTax
       );
 
-      const isStrictCatalogMode = mode === 'sale' || mode === 'wholesale' || mode === 'sale_return' || mode === 'quote';
-      const matchRes = matchProductStrictly(db, { name });
+      const activeDb = latestDbRef.current;
+      const isStrictCatalogMode = mode === 'sale' || mode === 'wholesale' || mode === 'sale_return' || mode === 'purchase_return' || mode === 'quote';
+      const matchRes = matchProductStrictly(activeDb, { name });
       let matched: Product | undefined = matchRes.exactMatch;
+      let dbForFifo = activeDb;
 
       if (!matched) {
         if (isStrictCatalogMode) {
@@ -1174,7 +1180,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         }
 
         if (!matched) {
-          const updated = JSON.parse(JSON.stringify(db)) as AccountingDB;
+          const updated = JSON.parse(JSON.stringify(activeDb)) as AccountingDB;
           const newProdCode = generateUniqueProductCode(updated);
           const newProdId = generateId('prod');
           const newProduct: Product = {
@@ -1201,13 +1207,15 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
           };
           updated.products.push(newProduct);
           matched = newProduct;
+          dbForFifo = updated;
+          latestDbRef.current = updated;
           onUpdateDb(updated);
         }
       }
 
       const computedNetTotal = roundMoney(Math.max(0, baseTotal - discount + tax));
       const calculatedTotal = total > 0 ? total : computedNetTotal;
-      const fifoLedger = buildProductFifoLedger(db, invoiceBranchId, editingInvoice?.id);
+      const fifoLedger = buildProductFifoLedger(dbForFifo, invoiceBranchId, editingInvoice?.id);
       const fifoSim = fifoLedger.simulateSaleFifoCost(matched.id, name, qty);
       const resolvedSaleCost = (fifoSim.hasVerifiedCost && fifoSim.effectiveUnitCost !== undefined)
         ? Number(fifoSim.effectiveUnitCost.toFixed(4))
@@ -1335,7 +1343,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         return {
           ...item,
           unitPrice: newPrice,
-          total: Math.max(0, item.qty * newPrice - (item.discount || 0))
+          total: roundMoney(Math.max(0, roundMoney(item.qty * newPrice) - roundMoney(item.discount || 0) + roundMoney(item.taxRate || 0)))
         };
       })
     );
@@ -1560,8 +1568,9 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
       return;
     }
 
-    const isSaleOrStrictCatalog = mode === 'sale' || mode === 'wholesale' || mode === 'sale_return' || mode === 'quote';
-    const matchRes = matchProductStrictly(db, { name });
+    const activeDb = latestDbRef.current;
+    const isSaleOrStrictCatalog = mode === 'sale' || mode === 'wholesale' || mode === 'sale_return' || mode === 'purchase_return' || mode === 'quote';
+    const matchRes = matchProductStrictly(activeDb, { name });
     let existingProd = matchRes.exactMatch;
 
     if (!existingProd && isSaleOrStrictCatalog) {
@@ -1569,7 +1578,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
       return;
     }
 
-    const updated = JSON.parse(JSON.stringify(db)) as AccountingDB;
+    const updated = JSON.parse(JSON.stringify(activeDb)) as AccountingDB;
     let newProd: Product;
 
     if (existingProd) {
@@ -1606,6 +1615,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
 
       updated.products.push(newProd);
       logAudit(updated, `إثبات صنف جديد أثناء الشراء (${invoiceBranch.name})`, `${newProd.name} (كود: ${newProd.code}) - الرصيد: ${initialQty}`);
+      latestDbRef.current = updated;
       onUpdateDb(updated);
     }
 
@@ -1665,7 +1675,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         return;
       }
 
-      const updated = JSON.parse(JSON.stringify(db)) as AccountingDB;
+      const updated = JSON.parse(JSON.stringify(latestDbRef.current)) as AccountingDB;
       const isCust = theme.partyRole === 'customer';
       const targetType = isCust ? 'customer' : 'supplier';
       const list = isCust ? updated.customers : updated.suppliers;
@@ -1702,6 +1712,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
 
       list.push(newParty);
       logAudit(updated, `إثبات ${theme.partyLabel} / شركة جديدة`, `${newParty.name} (${newParty.code})`);
+      latestDbRef.current = updated;
       onUpdateDb(updated);
 
       setSelectedParty(newParty);
@@ -1733,12 +1744,13 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     setInvoiceItems(prev => {
       const copy = [...prev];
       const disc = roundMoney(copy[modifyIndex].discount || 0);
+      const tax = roundMoney(copy[modifyIndex].taxRate || 0);
       copy[modifyIndex] = {
         ...copy[modifyIndex],
         qty: cleanQty,
         unitPrice: cleanPrice,
         spec: modifySpec,
-        total: roundMoney(Math.max(0, roundMoney(cleanQty * cleanPrice) - disc))
+        total: roundMoney(Math.max(0, roundMoney(cleanQty * cleanPrice) - disc + tax))
       };
       return copy;
     });
@@ -1790,7 +1802,8 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         return;
       }
 
-      const dupCheck = matchProductStrictly(db, { name: cleanName, code: newItemCode.trim() });
+      const activeDb = latestDbRef.current;
+      const dupCheck = matchProductStrictly(activeDb, { name: cleanName, code: newItemCode.trim() });
       if (dupCheck.exactMatch) {
         await appAlert(`الصنف "${dupCheck.exactMatch.name}" مسجل بالفعل بالكود (${dupCheck.exactMatch.code}) ولا يمكن تكراره.`, { variant: 'warning' });
         setShowEditItemModal(false);
@@ -1798,7 +1811,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         return;
       }
 
-      const updated = JSON.parse(JSON.stringify(db)) as AccountingDB;
+      const updated = JSON.parse(JSON.stringify(activeDb)) as AccountingDB;
 
       const resolvedCode = (newItemCode.trim() && !isDuplicateProduct(updated, newItemCode.trim()).isDuplicate)
         ? newItemCode.trim()
@@ -1829,6 +1842,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
 
       updated.products.push(newProd);
       logAudit(updated, `إضافة صنف من شاشة الفاتورة بفرع (${invoiceBranch.name})`, newProd.name);
+      latestDbRef.current = updated;
       onUpdateDb(updated);
 
       setShowEditItemModal(false);
@@ -1886,11 +1900,13 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
       return;
     }
 
-    // Strict catalog validation on Sales, Sale Returns, and Quotes (zero phantom sales items)
-    if (mode === 'sale' || mode === 'wholesale' || mode === 'sale_return' || mode === 'quote') {
-      const uncataloged = invoiceItems.find(it => !matchProductStrictly(db, { id: it.productId, code: it.productCode, name: it.productName, unit: it.unit }).exactMatch);
+    // Strict catalog validation on Sales, Returns, and Quotes (zero phantom items)
+    const activeDbSnapshot = latestDbRef.current;
+    if (mode === 'sale' || mode === 'wholesale' || mode === 'sale_return' || mode === 'purchase_return' || mode === 'quote') {
+      const uncataloged = invoiceItems.find(it => !matchProductStrictly(activeDbSnapshot, { id: it.productId, code: it.productCode, name: it.productName, unit: it.unit }).exactMatch);
       if (uncataloged) {
-        await appAlert(`لا يمكن ترحيل فاتورة البيع: الصنف "${uncataloged.productName || uncataloged.productCode}" غير مسجل في دليل الأصناف. يرجى اختياره من الكتالوج المعتمد.`, { variant: 'warning' });
+        const modeLabel = mode === 'purchase_return' ? 'مرتجع المشتريات' : mode === 'sale_return' ? 'مرتجع المبيعات' : mode === 'quote' ? 'عرض السعر' : 'فاتورة البيع';
+        await appAlert(`لا يمكن ترحيل ${modeLabel}: الصنف "${uncataloged.productName || uncataloged.productCode}" غير مسجل في دليل الأصناف. يرجى اختياره من الكتالوج المعتمد.`, { variant: 'warning' });
         return;
       }
     }
@@ -1991,7 +2007,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     saveLockRef.current = true;
     setIsSavingInvoice(true);
     try {
-      const updated = JSON.parse(JSON.stringify(db)) as AccountingDB;
+      const updated = JSON.parse(JSON.stringify(latestDbRef.current)) as AccountingDB;
 
       // Strict duplicate check for invoice/quote number within the current section
       if (isDuplicateInvoiceNumber(updated, invNum, editingInvoice?.id || editingQuote?.id, mode)) {
@@ -2479,6 +2495,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     const fifoLedgerBeforeInv = isSale ? buildProductFifoLedger(updated, invoiceBranchId, invId) : null;
     const activeChildIds = new Set<string>();
     const processedSmByProdId = new Map<string, StockMovement>();
+    let unresolvedStockItemName: string | null = null;
 
     savedInvoice.items.forEach(item => {
       const matchRes = matchProductStrictly(updated, {
@@ -2529,6 +2546,13 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         item.costPrice = unitBuy;
         item.hasVerifiedCost = unitBuy > 0;
         item.uncoveredQty = 0;
+      }
+
+      if (!prod) {
+        if (!unresolvedStockItemName) {
+          unresolvedStockItemName = item.productName || item.productCode || 'غير معروف';
+        }
+        return;
       }
 
       if (prod) {
@@ -2614,15 +2638,19 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
           activeMovementRef = movementPayload;
         }
 
-        // Recalculate product stock balance from deduplicated movements
+        // Recalculate product stock balance from deduplicated movements for this branch
         const hasAnyPurchaseSm = mode === 'purchase' || updated.stockMovements.some(sm =>
-          (sm.productId === prod.id || normalizeArabicText(sm.productName) === normProdName) && sm.type === 'purchase'
+          isBranchMatch(sm.branchId, invoiceBranchId) &&
+          (sm.productId === prod.id || normalizeArabicText(sm.productName) === normProdName) &&
+          sm.type === 'purchase'
         );
         const seenProdSmKeys = new Set<string>();
         const prodMovements: StockMovement[] = [];
         for (const sm of updated.stockMovements) {
+          if (!isBranchMatch(sm.branchId, invoiceBranchId)) continue;
           if (sm.productId !== prod.id && normalizeArabicText(sm.productName) !== normProdName) continue;
-          if (sm.type === 'opening' && hasAnyPurchaseSm) continue;
+          const isExplicitOpening = Boolean(sm.sourceId || (sm.refNumber && sm.refNumber.includes('افتتاحي')));
+          if (sm.type === 'opening' && !isExplicitOpening && hasAnyPurchaseSm) continue;
           const k = sm.sourceId ? `${sm.sourceId}::${prod.id}` : sm.id;
           if (!seenProdSmKeys.has(k)) {
             seenProdSmKeys.add(k);
@@ -2695,6 +2723,11 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
       }
     });
 
+    if (unresolvedStockItemName) {
+      await appAlert(`تعذر العثور على الصنف "${unresolvedStockItemName}" في دليل الأصناف لتحديث حركته المخزنية. تم إيقاف الترحيل لحماية أرصدة المخزون.`, { variant: 'error' });
+      return;
+    }
+
     // 2. Treasury entries for auto/direct payments belonging to this branch & chosen payment channel (in for sales, out for purchases)
     updated.treasury = updated.treasury.filter(t => t.sourceId !== invId && t.invoiceId !== invId);
     const manualInstallmentsPaid = (updated.vouchers || [])
@@ -2751,21 +2784,6 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
           }
         }
       });
-    }
-
-    // 2.5 Update customer / supplier current balances
-    if (activePartyId) {
-      if (isCust) {
-        const cust = updated.customers.find(c => c.id === activePartyId);
-        if (cust) {
-          cust.balance = calculateCustomerBalance(updated, cust.id);
-        }
-      } else {
-        const supp = updated.suppliers.find(s => s.id === activePartyId);
-        if (supp) {
-          supp.balance = calculateSupplierBalance(updated, supp.id);
-        }
-      }
     }
 
     // 3. Automated balanced double-entry journal (auto-payment portion to avoid double counting manual installment vouchers)
@@ -2855,6 +2873,20 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
       unblockActiveRecordIds(updated, newRetIds);
     }
 
+    // 5.2 Update customer / supplier current balances AFTER invoice, vouchers, and returns are committed
+    const affectedPartyIds = new Set<string>();
+    if (activePartyId) affectedPartyIds.add(activePartyId);
+    if (editingInvoice?.partyId) affectedPartyIds.add(editingInvoice.partyId);
+    affectedPartyIds.forEach(pId => {
+      if (isCust) {
+        const cust = updated.customers.find(c => c.id === pId);
+        if (cust) cust.balance = calculateCustomerBalance(updated, cust.id);
+      } else {
+        const supp = updated.suppliers.find(s => s.id === pId);
+        if (supp) supp.balance = calculateSupplierBalance(updated, supp.id);
+      }
+    });
+
       // 6. Audit
       logAudit(
         updated,
@@ -2869,6 +2901,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         return;
       }
 
+      latestDbRef.current = updated;
       onUpdateDb(updated);
 
       // Clear saved drafts from localStorage
