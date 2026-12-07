@@ -30,6 +30,8 @@ import {
   generateId,
   calculateCustomerBalance,
   calculateSupplierBalance,
+  calculateAllCustomerBalancesMap,
+  calculateAllSupplierBalancesMap,
   logAudit,
   isDuplicateParty,
   getNextUniquePartyCode,
@@ -94,14 +96,10 @@ export const PartiesView: React.FC<PartiesViewProps> = ({
 
   const partiesList = useMemo(() => (isCustomer ? db.customers : db.suppliers), [isCustomer, db.customers, db.suppliers]);
 
-  // Precompute party balances once in an O(1) lookup Map instead of thousands of scans in sort
+  // Precompute party balances once in a single O(I + V + R) pass instead of N separate scans
   const partyBalances = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const p of partiesList) {
-      map.set(p.id, isCustomer ? calculateCustomerBalance(db, p.id) : calculateSupplierBalance(db, p.id));
-    }
-    return map;
-  }, [partiesList, isCustomer, db]);
+    return isCustomer ? calculateAllCustomerBalancesMap(db) : calculateAllSupplierBalancesMap(db);
+  }, [isCustomer, db]);
 
   const filteredParties = useMemo(() => {
     const s = searchTerm.trim().toLowerCase();

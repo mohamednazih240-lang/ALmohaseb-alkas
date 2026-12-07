@@ -1,9 +1,8 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback, Suspense, lazy } from 'react';
 import {
   loadDatabase,
   saveDatabase,
   loadTenantDatabase,
-  calculateFinancialSummary,
   loadFromIndexedDB,
   isCompanyMawan,
   sanitizeCompanyDatabase,
@@ -17,54 +16,14 @@ import {
   Branch,
   AppSettings
 } from './types/accounting';
-import {
-  getCompaniesList,
-  setActiveTenantId,
-  getCompanyTenant,
-  getActiveTenantId,
-  EKHWA_TENANT_ID,
-  EKHWA_CODE,
-  EKHWA_DEFAULT_PIN,
-  MAWAN_TENANT_ID,
-  MAWAN_CODE,
-  MAWAN_DEFAULT_PIN
-} from './services/tenantService';
-import { Lock, Eye, EyeOff, AlertCircle, Building2, Check, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { Header } from './components/Header';
 import { Sidebar, PageId, canUserAccessPage } from './components/Sidebar';
 import { DashboardView } from './components/DashboardView';
-import { SalesView } from './components/SalesView';
-import { PurchasesView } from './components/PurchasesView';
-import { QuotesOrdersView } from './components/QuotesOrdersView';
-import { ReturnsView } from './components/ReturnsView';
-import { PartiesView } from './components/PartiesView';
-import { VouchersView } from './components/VouchersView';
-import { InventoryView } from './components/InventoryView';
-import { TreasuryFinanceView } from './components/TreasuryFinanceView';
-import { ReportsView } from './components/ReportsView';
-import { SystemViews } from './components/SystemViews';
-import { InvoicePrintModal } from './components/InvoicePrintModal';
-import { QuickSearchModal } from './components/QuickSearchModal';
-import { ProductModal } from './components/ProductModal';
-import { SellingPricesView } from './components/SellingPricesView';
-import { DailyClosingView } from './components/DailyClosingView';
-import { ProfitsView } from './components/ProfitsView';
-import { YearEndClosingView } from './components/YearEndClosingView';
-import { BankReconciliationView } from './components/BankReconciliationView';
-import { CostCentersView } from './components/CostCentersView';
-import { CurrenciesView } from './components/CurrenciesView';
-import { FixedAssetsView } from './components/FixedAssetsView';
-import { ProcurementView } from './components/ProcurementView';
-import { BarcodePrintingView } from './components/BarcodePrintingView';
-import { LoginView } from './components/LoginView';
-import { GoogleDriveBackupModal } from './components/GoogleDriveBackupModal';
-import { BranchPinModal } from './components/BranchPinModal';
 import { PWAInstallBanner } from './components/PWAInstallBanner';
-import { QuickMenuPage } from './components/QuickMenuPage';
 import { AppDialogHost } from './components/AppDialogHost';
 import { useModalBackHandler } from './hooks/useModalBackHandler';
 import { getStoredAuthSession, logoutUser, AuthSession } from './services/firebaseAuth';
-import { mergeCatalogIntoDb } from './data/defaultCatalog1001';
 import {
   subscribeToCloudDatabase,
   subscribeToCloudMergedPush,
@@ -76,8 +35,40 @@ import {
   normalizeCompanyCode,
   testFirestoreConnection,
   doesCloudNeedCleanupSync,
+  isBrowserOffline,
+  hasCompanyPendingSync,
+  markCompanyPendingSync,
+  clearCompanyPendingSync,
   CloudSyncState
 } from './services/cloudSyncService';
+
+const SalesView = lazy(() => import('./components/SalesView').then(m => ({ default: m.SalesView })));
+const PurchasesView = lazy(() => import('./components/PurchasesView').then(m => ({ default: m.PurchasesView })));
+const QuotesOrdersView = lazy(() => import('./components/QuotesOrdersView').then(m => ({ default: m.QuotesOrdersView })));
+const ReturnsView = lazy(() => import('./components/ReturnsView').then(m => ({ default: m.ReturnsView })));
+const PartiesView = lazy(() => import('./components/PartiesView').then(m => ({ default: m.PartiesView })));
+const VouchersView = lazy(() => import('./components/VouchersView').then(m => ({ default: m.VouchersView })));
+const InventoryView = lazy(() => import('./components/InventoryView').then(m => ({ default: m.InventoryView })));
+const TreasuryFinanceView = lazy(() => import('./components/TreasuryFinanceView').then(m => ({ default: m.TreasuryFinanceView })));
+const ReportsView = lazy(() => import('./components/ReportsView').then(m => ({ default: m.ReportsView })));
+const SystemViews = lazy(() => import('./components/SystemViews').then(m => ({ default: m.SystemViews })));
+const InvoicePrintModal = lazy(() => import('./components/InvoicePrintModal').then(m => ({ default: m.InvoicePrintModal })));
+const QuickSearchModal = lazy(() => import('./components/QuickSearchModal').then(m => ({ default: m.QuickSearchModal })));
+const ProductModal = lazy(() => import('./components/ProductModal').then(m => ({ default: m.ProductModal })));
+const SellingPricesView = lazy(() => import('./components/SellingPricesView').then(m => ({ default: m.SellingPricesView })));
+const DailyClosingView = lazy(() => import('./components/DailyClosingView').then(m => ({ default: m.DailyClosingView })));
+const ProfitsView = lazy(() => import('./components/ProfitsView').then(m => ({ default: m.ProfitsView })));
+const YearEndClosingView = lazy(() => import('./components/YearEndClosingView').then(m => ({ default: m.YearEndClosingView })));
+const BankReconciliationView = lazy(() => import('./components/BankReconciliationView').then(m => ({ default: m.BankReconciliationView })));
+const CostCentersView = lazy(() => import('./components/CostCentersView').then(m => ({ default: m.CostCentersView })));
+const CurrenciesView = lazy(() => import('./components/CurrenciesView').then(m => ({ default: m.CurrenciesView })));
+const FixedAssetsView = lazy(() => import('./components/FixedAssetsView').then(m => ({ default: m.FixedAssetsView })));
+const ProcurementView = lazy(() => import('./components/ProcurementView').then(m => ({ default: m.ProcurementView })));
+const BarcodePrintingView = lazy(() => import('./components/BarcodePrintingView').then(m => ({ default: m.BarcodePrintingView })));
+const LoginView = lazy(() => import('./components/LoginView').then(m => ({ default: m.LoginView })));
+const GoogleDriveBackupModal = lazy(() => import('./components/GoogleDriveBackupModal').then(m => ({ default: m.GoogleDriveBackupModal })));
+const BranchPinModal = lazy(() => import('./components/BranchPinModal').then(m => ({ default: m.BranchPinModal })));
+const QuickMenuPage = lazy(() => import('./components/QuickMenuPage').then(m => ({ default: m.QuickMenuPage })));
 
 export default function App() {
   const [db, setDb] = useState<AccountingDB>(() => {
@@ -104,16 +95,16 @@ export default function App() {
 
   // Cloud Sync state
   const [syncState, setSyncState] = useState<CloudSyncState>({
-    status: 'connected',
+    status: isBrowserOffline() ? 'offline' : 'connected',
     lastSyncedAt: Date.now(),
     lastUpdatedBy: 'النظام'
   });
   const dbRef = useRef<AccountingDB>(db);
   dbRef.current = db;
-  const hasPendingCloudPushRef = useRef<boolean>(false);
+  const hasPendingCloudPushRef = useRef<boolean>(hasCompanyPendingSync(db.settings?.companyCode));
   const localMutationSeqRef = useRef<number>(0);
   const lastLocalMutationAtRef = useRef<number>(0);
-  const syncStatusRef = useRef<CloudSyncState['status']>('connected');
+  const syncStatusRef = useRef<CloudSyncState['status']>(syncState.status);
   syncStatusRef.current = syncState.status;
 
   // Authentication & Google Drive states:
@@ -306,72 +297,87 @@ export default function App() {
     let isMounted = true;
 
     const bootstrapDatabase = async () => {
-      void testFirestoreConnection();
-
-      // 1. Hydrate from IndexedDB first so local logo & rich records are in state before cloud merge runs
-      let initialCompanyCode = normalizeCompanyCode(db.settings.companyCode);
+      // 1. Hydrate from IndexedDB first so offline & rich records are immediately ready without network
+      let initialCompanyCode = normalizeCompanyCode(dbRef.current.settings.companyCode);
+      hasPendingCloudPushRef.current = hasCompanyPendingSync(initialCompanyCode);
       try {
         const idbData = await loadFromIndexedDB();
         if (isMounted && idbData && idbData.settings) {
           const readyDb = sanitizeCompanyDatabase(idbData);
           initialCompanyCode = normalizeCompanyCode(readyDb.settings.companyCode);
-          setDb(prevDb => {
-            const finalHydrated = mergeLocalAndCloudDb(prevDb, readyDb, prevDb.currentUser);
-            saveDatabase(finalHydrated);
-            return finalHydrated;
-          });
+          hasPendingCloudPushRef.current = hasCompanyPendingSync(initialCompanyCode);
+          const currentLocal = dbRef.current;
+          const finalHydrated = mergeLocalAndCloudDb(currentLocal, readyDb, currentLocal.currentUser);
+          dbRef.current = finalHydrated;
+          setDb(finalHydrated);
+          saveDatabase(finalHydrated);
         }
       } catch (e) {
         console.warn('IndexedDB startup hydration notice:', e);
       }
 
-      // 2. Fetch fresh cloud database on startup (never overwrites a saved local logo with empty string)
+      if (isBrowserOffline()) {
+        return;
+      }
+
+      void testFirestoreConnection();
+
+      // 2. Fetch fresh cloud database on startup (never overwrites offline changes or saved local logo)
       try {
+        const bootSeq = localMutationSeqRef.current;
         const cloudDb = await fetchDatabaseFromCloud(initialCompanyCode);
         if (isMounted && cloudDb && Array.isArray(cloudDb.products) && cloudDb.settings) {
-          setDb(prevDb => {
-            const effectiveCloud = cloudDb;
-            if (!effectiveCloud.cleanGeneration) {
-              effectiveCloud.cleanGeneration = 5;
-            }
+          const prevDb = dbRef.current;
+          const effectiveCloud = cloudDb;
+          if (!effectiveCloud.cleanGeneration) {
+            effectiveCloud.cleanGeneration = 5;
+          }
 
-            // If local has newly entered products and cloud does not have them yet, preserve and sync them to cloud
-            if (prevDb.products && prevDb.products.length > 0 && (!effectiveCloud.products || effectiveCloud.products.length === 0)) {
-              effectiveCloud.products = prevDb.products;
-              pushDatabaseToCloud(effectiveCloud, true);
-            }
+          if (prevDb.products && prevDb.products.length > 0 && (!effectiveCloud.products || effectiveCloud.products.length === 0)) {
+            effectiveCloud.products = prevDb.products;
+            void pushDatabaseToCloud(effectiveCloud, true);
+          }
 
-            const storedSession = getStoredAuthSession();
-            const currentLocalUser = storedSession?.user || prevDb.currentUser;
-            const matchedUser = currentLocalUser ? cloudDb.users?.find(u => u.id === currentLocalUser.id || u.username === currentLocalUser.username) : null;
-            const effectiveUser = matchedUser ? { ...matchedUser, lastLogin: currentLocalUser?.lastLogin } : currentLocalUser;
-            const ensuredCloud = sanitizeCompanyDatabase(cloudDb);
+          const storedSession = getStoredAuthSession();
+          const currentLocalUser = storedSession?.user || prevDb.currentUser;
+          const matchedUser = currentLocalUser ? cloudDb.users?.find(u => u.id === currentLocalUser.id || u.username === currentLocalUser.username) : null;
+          const effectiveUser = matchedUser ? { ...matchedUser, lastLogin: currentLocalUser?.lastLogin } : currentLocalUser;
+          const ensuredCloud = sanitizeCompanyDatabase(cloudDb);
 
-            const merged = mergeLocalAndCloudDb(prevDb, effectiveCloud, effectiveUser);
-            saveDatabase(merged);
+          const merged = mergeLocalAndCloudDb(prevDb, effectiveCloud, effectiveUser);
+          dbRef.current = merged;
+          setDb(merged);
+          saveDatabase(merged);
 
-            // If local had richer invoice data, local deletions missing from cloud, unnormalized sequences, or a local logo missing from cloud, sync back immediately
-            const hasRicherLocal = merged.invoices.some(inv => {
-              const cloudInv = (ensuredCloud.invoices || []).find(ci => ci.id === inv.id);
-              return !cloudInv || (inv.items?.length || 0) > (cloudInv.items?.length || 0);
-            });
-            const cloudDelSet = new Set<string>(ensuredCloud.deletedRecordIds || []);
-            const hasUnsyncedDeletions = (merged.deletedRecordIds || []).some(id => !cloudDelSet.has(id));
-            const hasLocalClosingsMissingFromCloud = (merged.dailyClosings || []).some(
-              dc => !(ensuredCloud.dailyClosings || []).some(cc => cc.id === dc.id)
-            );
-            const needsCloudLogoRepair = Boolean(merged.settings.logo && !ensuredCloud.settings?.logo);
-            const needsCloudPhantomCleanup = doesCloudNeedCleanupSync(initialCompanyCode, merged);
-            const needsSequenceSync = (cloudDb.settings?.sequencesNormalizedVersion || 0) < 2;
-            if (hasRicherLocal || hasLocalClosingsMissingFromCloud || hasUnsyncedDeletions || needsCloudLogoRepair || needsCloudPhantomCleanup || needsSequenceSync) {
-              hasPendingCloudPushRef.current = true;
-              void pushDatabaseToCloud(merged, true).then(ok => {
-                if (ok) hasPendingCloudPushRef.current = false;
-              });
-            }
-
-            return merged;
+          const hasPendingOffline = hasCompanyPendingSync(initialCompanyCode) || hasPendingCloudPushRef.current;
+          const hasRicherLocal = merged.invoices.some(inv => {
+            const cloudInv = (ensuredCloud.invoices || []).find(ci => ci.id === inv.id);
+            return !cloudInv || (inv.items?.length || 0) > (cloudInv.items?.length || 0);
           });
+          const cloudDelSet = new Set<string>(ensuredCloud.deletedRecordIds || []);
+          const hasUnsyncedDeletions = (merged.deletedRecordIds || []).some(id => !cloudDelSet.has(id));
+          const hasLocalClosingsMissingFromCloud = (merged.dailyClosings || []).some(
+            dc => !(ensuredCloud.dailyClosings || []).some(cc => cc.id === dc.id)
+          );
+          const needsCloudLogoRepair = Boolean(merged.settings.logo && !ensuredCloud.settings?.logo);
+          const needsCloudPhantomCleanup = doesCloudNeedCleanupSync(initialCompanyCode, merged);
+          const needsSequenceSync = (cloudDb.settings?.sequencesNormalizedVersion || 0) < 2;
+          if (hasPendingOffline || hasRicherLocal || hasLocalClosingsMissingFromCloud || hasUnsyncedDeletions || needsCloudLogoRepair || needsCloudPhantomCleanup || needsSequenceSync) {
+            hasPendingCloudPushRef.current = true;
+            markCompanyPendingSync(initialCompanyCode, bootSeq);
+            void pushDatabaseToCloud(merged, true).then(ok => {
+              if (ok && localMutationSeqRef.current === bootSeq) {
+                hasPendingCloudPushRef.current = false;
+                clearCompanyPendingSync(initialCompanyCode, bootSeq);
+              }
+            });
+          }
+        } else if (isMounted && (hasCompanyPendingSync(initialCompanyCode) || hasPendingCloudPushRef.current)) {
+          const ok = await pushDatabaseToCloud(dbRef.current, true);
+          if (ok && localMutationSeqRef.current === bootSeq) {
+            hasPendingCloudPushRef.current = false;
+            clearCompanyPendingSync(initialCompanyCode, bootSeq);
+          }
         }
       } catch (e) {
         console.warn('Cloud startup hydration notice:', e);
@@ -387,19 +393,19 @@ export default function App() {
     });
     const unsubMergedPush = subscribeToCloudMergedPush((mergedFromCloud, companyCode) => {
       if (normalizeCompanyCode(dbRef.current.settings?.companyCode) !== companyCode) return;
-      setDb(prevDb => {
-        const storedSession = getStoredAuthSession();
-        const currentLocalUser = storedSession?.user || prevDb.currentUser;
-        const matchedUser = currentLocalUser
-          ? mergedFromCloud.users?.find(u => u.id === currentLocalUser.id || u.username === currentLocalUser.username)
-          : null;
-        const effectiveUser = matchedUser
-          ? { ...matchedUser, lastLogin: currentLocalUser?.lastLogin }
-          : currentLocalUser;
-        const nextDb = mergeLocalAndCloudDb(prevDb, mergedFromCloud, effectiveUser);
-        saveDatabase(nextDb);
-        return nextDb;
-      });
+      const prevDb = dbRef.current;
+      const storedSession = getStoredAuthSession();
+      const currentLocalUser = storedSession?.user || prevDb.currentUser;
+      const matchedUser = currentLocalUser
+        ? mergedFromCloud.users?.find(u => u.id === currentLocalUser.id || u.username === currentLocalUser.username)
+        : null;
+      const effectiveUser = matchedUser
+        ? { ...matchedUser, lastLogin: currentLocalUser?.lastLogin }
+        : currentLocalUser;
+      const nextDb = mergeLocalAndCloudDb(prevDb, mergedFromCloud, effectiveUser);
+      dbRef.current = nextDb;
+      setDb(nextDb);
+      saveDatabase(nextDb);
     });
 
     return () => {
@@ -428,55 +434,58 @@ export default function App() {
         );
       }
 
-      setDb(prevDb => {
-        const storedSession = getStoredAuthSession();
-        const currentLocalUser = storedSession?.user || prevDb.currentUser;
-        const matchedUser = currentLocalUser
-          ? remoteDb.users?.find(u => u.id === currentLocalUser.id || u.username === currentLocalUser.username)
-          : null;
+      const prevDb = dbRef.current;
+      const storedSession = getStoredAuthSession();
+      const currentLocalUser = storedSession?.user || prevDb.currentUser;
+      const matchedUser = currentLocalUser
+        ? remoteDb.users?.find(u => u.id === currentLocalUser.id || u.username === currentLocalUser.username)
+        : null;
 
-        // If this user was deleted by the manager from the system:
-        if (storedSession && !matchedUser && currentLocalUser && currentLocalUser.role !== 'مدير') {
-          localStorage.removeItem('hesabaty_active_user');
-          setAuthSession(null);
-          setShowLoginView(true);
-          return {
-            ...remoteDb,
-            currentUser: remoteDb.users[0]
-          };
-        }
+      // If this user was deleted by the manager from the system:
+      if (storedSession && !matchedUser && currentLocalUser && currentLocalUser.role !== 'مدير') {
+        localStorage.removeItem('hesabaty_active_user');
+        setAuthSession(null);
+        setShowLoginView(true);
+        const resetDb = {
+          ...remoteDb,
+          currentUser: remoteDb.users[0]
+        };
+        dbRef.current = resetDb;
+        setDb(resetDb);
+        return;
+      }
 
-        // Apply updated role & permissions while keeping local login session
-        const effectiveUser = matchedUser
-          ? { ...matchedUser, lastLogin: currentLocalUser?.lastLogin }
-          : currentLocalUser;
+      // Apply updated role & permissions while keeping local login session
+      const effectiveUser = matchedUser
+        ? { ...matchedUser, lastLogin: currentLocalUser?.lastLogin }
+        : currentLocalUser;
 
-        if (storedSession && effectiveUser) {
-          const updatedSession: AuthSession = {
-            ...storedSession,
-            user: effectiveUser
-          };
-          localStorage.setItem('hesabaty_active_user', JSON.stringify(updatedSession));
-          setAuthSession(updatedSession);
-        }
+      if (storedSession && effectiveUser) {
+        const updatedSession: AuthSession = {
+          ...storedSession,
+          user: effectiveUser
+        };
+        localStorage.setItem('hesabaty_active_user', JSON.stringify(updatedSession));
+        setAuthSession(updatedSession);
+      }
 
-        // Restrict branch view if user has assigned branch and cannot manage branches
-        if (effectiveUser?.branchId && !effectiveUser.permissions?.canManageBranches && effectiveUser.role !== 'مدير') {
-          setActiveBranchId(effectiveUser.branchId);
-        }
+      // Restrict branch view if user has assigned branch and cannot manage branches
+      if (effectiveUser?.branchId && !effectiveUser.permissions?.canManageBranches && effectiveUser.role !== 'مدير') {
+        setActiveBranchId(effectiveUser.branchId);
+      }
 
-        const merged = mergeLocalAndCloudDb(prevDb, remoteDb, effectiveUser);
-        saveDatabase(merged);
-        return merged;
-      });
+      const merged = mergeLocalAndCloudDb(prevDb, remoteDb, effectiveUser);
+      dbRef.current = merged;
+      setDb(merged);
+      saveDatabase(merged);
     }, currentCompanyCode);
 
     return () => {
       unsubCloud();
     };
-  }, [db.settings.companyCode, authSession?.user?.id, mergeLocalAndCloudDb]);
+  }, [db.settings.companyCode, authSession?.user?.id, mergeLocalAndCloudDb, showLiveSyncToast]);
 
-  // Lightweight periodic & on-focus sync fallback + automatic retry of pending local changes (strictly scoped to Mawan COMP-102)
+  // Lightweight periodic & on-focus/reconnect sync + automatic retry of pending offline changes
   useEffect(() => {
     const currentCompanyCode = normalizeCompanyCode(db.settings.companyCode);
     if (!isCompanyMawan(currentCompanyCode)) {
@@ -486,12 +495,16 @@ export default function App() {
 
     const pullLatest = async (forceCheck: boolean = false) => {
       try {
+        if (isBrowserOffline()) {
+          return;
+        }
         // Never download & merge stale cloud data while a local edit/delete push is actively uploading
         if (isCloudPushInFlight() || (Date.now() - lastLocalMutationAtRef.current < 3000)) {
           return;
         }
         const needsRetryPush =
           hasPendingCloudPushRef.current ||
+          hasCompanyPendingSync(currentCompanyCode) ||
           syncStatusRef.current === 'offline' ||
           syncStatusRef.current === 'error';
 
@@ -512,94 +525,103 @@ export default function App() {
           return;
         }
         if (cloudDb && Array.isArray(cloudDb.products) && cloudDb.settings) {
+          const prevDb = dbRef.current;
+          const cloudAuditTime = cloudDb.audit?.[0]?.at ? new Date(cloudDb.audit[0].at).getTime() : 0;
+          const prevAuditTime = prevDb.audit?.[0]?.at ? new Date(prevDb.audit[0].at).getTime() : 0;
+          const deletedIdsSet = getAllDeletedRecordIds(prevDb, getAllDeletedRecordIds(cloudDb));
+
+          const hasCountDiff =
+            (cloudDb.invoices?.length || 0) !== (prevDb.invoices?.length || 0) ||
+            (cloudDb.quotes?.length || 0) !== (prevDb.quotes?.length || 0) ||
+            (cloudDb.orders?.length || 0) !== (prevDb.orders?.length || 0) ||
+            (cloudDb.vouchers?.length || 0) !== (prevDb.vouchers?.length || 0) ||
+            (cloudDb.treasury?.length || 0) !== (prevDb.treasury?.length || 0) ||
+            (cloudDb.dailyClosings?.length || 0) !== (prevDb.dailyClosings?.length || 0) ||
+            (cloudDb.expenses?.length || 0) !== (prevDb.expenses?.length || 0) ||
+            (cloudDb.revenues?.length || 0) !== (prevDb.revenues?.length || 0) ||
+            (cloudDb.returns?.length || 0) !== (prevDb.returns?.length || 0) ||
+            (cloudDb.stockMovements?.length || 0) !== (prevDb.stockMovements?.length || 0) ||
+            (cloudDb.products?.length || 0) !== (prevDb.products?.length || 0) ||
+            (cloudDb.deletedRecordIds?.length || 0) !== (prevDb.deletedRecordIds?.length || 0) ||
+            (cloudDb.deletedInvoiceIds?.length || 0) !== (prevDb.deletedInvoiceIds?.length || 0);
+          const hasMissingCloudInvoice = (cloudDb.invoices || []).some(
+            ci => !deletedIdsSet.has(ci.id) && !(prevDb.invoices || []).some(pi => pi.id === ci.id)
+          );
+          const hasUnsyncedLocalInvoice = (prevDb.invoices || []).some(
+            pi => !deletedIdsSet.has(pi.id) && !(cloudDb.invoices || []).some(ci => ci.id === pi.id)
+          );
+          const hasNewerAudit = cloudAuditTime > prevAuditTime || (cloudDb.audit?.length || 0) !== (prevDb.audit?.length || 0);
+
           let mergedToPush: AccountingDB | null = null;
-          setDb(prevDb => {
-            const cloudAuditTime = cloudDb.audit?.[0]?.at ? new Date(cloudDb.audit[0].at).getTime() : 0;
-            const prevAuditTime = prevDb.audit?.[0]?.at ? new Date(prevDb.audit[0].at).getTime() : 0;
-            const deletedIdsSet = getAllDeletedRecordIds(prevDb, getAllDeletedRecordIds(cloudDb));
-
-            const hasCountDiff =
-              (cloudDb.invoices?.length || 0) !== (prevDb.invoices?.length || 0) ||
-              (cloudDb.quotes?.length || 0) !== (prevDb.quotes?.length || 0) ||
-              (cloudDb.orders?.length || 0) !== (prevDb.orders?.length || 0) ||
-              (cloudDb.vouchers?.length || 0) !== (prevDb.vouchers?.length || 0) ||
-              (cloudDb.treasury?.length || 0) !== (prevDb.treasury?.length || 0) ||
-              (cloudDb.dailyClosings?.length || 0) !== (prevDb.dailyClosings?.length || 0) ||
-              (cloudDb.expenses?.length || 0) !== (prevDb.expenses?.length || 0) ||
-              (cloudDb.revenues?.length || 0) !== (prevDb.revenues?.length || 0) ||
-              (cloudDb.returns?.length || 0) !== (prevDb.returns?.length || 0) ||
-              (cloudDb.stockMovements?.length || 0) !== (prevDb.stockMovements?.length || 0) ||
-              (cloudDb.products?.length || 0) !== (prevDb.products?.length || 0) ||
-              (cloudDb.deletedRecordIds?.length || 0) !== (prevDb.deletedRecordIds?.length || 0) ||
-              (cloudDb.deletedInvoiceIds?.length || 0) !== (prevDb.deletedInvoiceIds?.length || 0);
-            const hasMissingCloudInvoice = (cloudDb.invoices || []).some(
-              ci => !deletedIdsSet.has(ci.id) && !(prevDb.invoices || []).some(pi => pi.id === ci.id)
-            );
-            const hasUnsyncedLocalInvoice = (prevDb.invoices || []).some(
-              pi => !deletedIdsSet.has(pi.id) && !(cloudDb.invoices || []).some(ci => ci.id === pi.id)
-            );
-            const hasNewerAudit = cloudAuditTime > prevAuditTime || (cloudDb.audit?.length || 0) !== (prevDb.audit?.length || 0);
-
-            if (remoteTimestampChanged || hasCountDiff || hasMissingCloudInvoice || hasUnsyncedLocalInvoice || hasNewerAudit) {
-              const storedSession = getStoredAuthSession();
-              const currentLocalUser = storedSession?.user || prevDb.currentUser;
-              const matchedUser = currentLocalUser ? cloudDb.users?.find(u => u.id === currentLocalUser.id || u.username === currentLocalUser.username) : null;
-              const effectiveUser = matchedUser ? { ...matchedUser, lastLogin: currentLocalUser?.lastLogin } : currentLocalUser;
-              const merged = mergeLocalAndCloudDb(prevDb, cloudDb, effectiveUser);
-              saveDatabase(merged);
-              if (needsRetryPush || hasUnsyncedLocalInvoice || doesCloudNeedCleanupSync(currentCompanyCode, merged)) {
-                mergedToPush = merged;
-              }
-              return merged;
+          if (remoteTimestampChanged || hasCountDiff || hasMissingCloudInvoice || hasUnsyncedLocalInvoice || hasNewerAudit) {
+            const storedSession = getStoredAuthSession();
+            const currentLocalUser = storedSession?.user || prevDb.currentUser;
+            const matchedUser = currentLocalUser ? cloudDb.users?.find(u => u.id === currentLocalUser.id || u.username === currentLocalUser.username) : null;
+            const effectiveUser = matchedUser ? { ...matchedUser, lastLogin: currentLocalUser?.lastLogin } : currentLocalUser;
+            const merged = mergeLocalAndCloudDb(prevDb, cloudDb, effectiveUser);
+            dbRef.current = merged;
+            setDb(merged);
+            saveDatabase(merged);
+            if (needsRetryPush || hasUnsyncedLocalInvoice || doesCloudNeedCleanupSync(currentCompanyCode, merged)) {
+              mergedToPush = merged;
             }
-            return prevDb;
-          });
+          }
           if (mergedToPush) {
             const ok = await pushDatabaseToCloud(mergedToPush, true);
             if (ok && localMutationSeqRef.current === pullStartedAtMutationSeq) {
               hasPendingCloudPushRef.current = false;
+              clearCompanyPendingSync(currentCompanyCode, pullStartedAtMutationSeq);
             }
           }
         } else if (needsRetryPush) {
           const ok = await pushDatabaseToCloud(dbRef.current, true);
           if (ok && localMutationSeqRef.current === pullStartedAtMutationSeq) {
             hasPendingCloudPushRef.current = false;
+            clearCompanyPendingSync(currentCompanyCode, pullStartedAtMutationSeq);
           }
         }
-      } catch (e) {
+      } catch {
         // silent
       }
     };
 
-    const handleFocus = () => pullLatest(true);
+    const handleFocus = () => { void pullLatest(true); };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void pullLatest(true);
+      }
+    };
     window.addEventListener('focus', handleFocus);
-    window.addEventListener('visibilitychange', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('online', handleFocus);
     window.addEventListener('resume', handleFocus);
 
-    const intervalId = setInterval(() => pullLatest(false), 8000);
+    const intervalId = setInterval(() => { void pullLatest(false); }, 8000);
 
     return () => {
       window.removeEventListener('focus', handleFocus);
-      window.removeEventListener('visibilitychange', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('online', handleFocus);
       window.removeEventListener('resume', handleFocus);
       clearInterval(intervalId);
     };
   }, [db.settings.companyCode, mergeLocalAndCloudDb]);
 
-  // Save changes to IndexedDB, localStorage, and Firestore Cloud Realtime (COMP-102 Mawan)
+  // Save changes immediately to IndexedDB, localStorage, and queue/push to Cloud Firestore
   const handleUpdateDb = useCallback((updated: AccountingDB, skipCloudPush?: boolean) => {
     const mutationSeq = ++localMutationSeqRef.current;
     lastLocalMutationAtRef.current = Date.now();
     dbRef.current = updated;
     setDb(updated);
     saveDatabase(updated);
-    if (!skipCloudPush && isCompanyMawan(updated.settings?.companyCode)) {
+    const companyCode = normalizeCompanyCode(updated.settings?.companyCode);
+    if (!skipCloudPush && isCompanyMawan(companyCode)) {
       hasPendingCloudPushRef.current = true;
+      markCompanyPendingSync(companyCode, mutationSeq);
       void pushDatabaseToCloud(updated, true).then(ok => {
         if (ok && localMutationSeqRef.current === mutationSeq) {
           hasPendingCloudPushRef.current = false;
+          clearCompanyPendingSync(companyCode, mutationSeq);
         }
       });
     }
@@ -611,6 +633,15 @@ export default function App() {
     if (!isCompanyMawan(companyCode)) {
       return;
     }
+    if (isBrowserOffline()) {
+      showLiveSyncToast(
+        'لا يوجد اتصال بالإنترنت حالياً — تم تجهيز الحركات محلياً وستُرفع وتتزامن تلقائياً فور عودة الاتصال',
+        'الوضع دون إنترنت',
+        3200
+      );
+      return;
+    }
+    const syncSeq = localMutationSeqRef.current;
     try {
       const cloudDb = await fetchDatabaseFromCloud(companyCode);
       if (cloudDb) {
@@ -619,7 +650,10 @@ export default function App() {
         setDb(unified);
         saveDatabase(unified);
         const ok = await pushDatabaseToCloud(unified, true);
-        if (ok) hasPendingCloudPushRef.current = false;
+        if (ok && localMutationSeqRef.current === syncSeq) {
+          hasPendingCloudPushRef.current = false;
+          clearCompanyPendingSync(companyCode, syncSeq);
+        }
         showLiveSyncToast(
           ok
             ? `تمت المزامنة اللحظية بنجاح: تم توحيد ${unified.invoices.length} فاتورة بين كافة الأجهزة`
@@ -629,7 +663,10 @@ export default function App() {
         );
       } else {
         const ok = await pushDatabaseToCloud(currentDb, true);
-        if (ok) hasPendingCloudPushRef.current = false;
+        if (ok && localMutationSeqRef.current === syncSeq) {
+          hasPendingCloudPushRef.current = false;
+          clearCompanyPendingSync(companyCode, syncSeq);
+        }
         showLiveSyncToast(
           ok
             ? 'تم إرسال ومزامنة كافة بيانات جهازك إلى السحابة بنجاح'
@@ -751,7 +788,17 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const summary = useMemo(() => calculateFinancialSummary(db), [db]);
+  const lowStockCount = useMemo(() => {
+    const products = db.products || [];
+    let count = 0;
+    for (let i = 0; i < products.length; i++) {
+      const p = products[i];
+      if (p.minStock > 0 && p.currentQty <= p.minStock) {
+        count++;
+      }
+    }
+    return count;
+  }, [db.products]);
 
   const getPageTitle = (page: PageId): string => {
     switch (page) {
@@ -816,7 +863,7 @@ export default function App() {
         activeBranchId={activeBranchId}
         onSelectBranch={handleRequestBranchSwitch}
         onOpenCreateBranch={() => navigateToPage('branches')}
-        lowStockCount={summary.lowStockCount}
+        lowStockCount={lowStockCount}
         onOpenQuickSearch={() => setShowQuickSearch(true)}
         onToggleSidebar={() => setSidebarOpen(prev => !prev)}
         onOpenDriveBackup={() => setShowDriveBackupModal(true)}
@@ -870,6 +917,13 @@ export default function App() {
               : 'p-2.5 sm:p-6 pb-20 sm:pb-10'
           }`}
         >
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center py-16 text-xs font-bold text-slate-500">
+                جارٍ التحميل...
+              </div>
+            }
+          >
           {currentPage === 'quick_menu' && (
             <QuickMenuPage
               db={db}
@@ -1137,106 +1191,125 @@ export default function App() {
               onOpenGoogleDriveBackup={() => setShowDriveBackupModal(true)}
             />
           )}
+          </Suspense>
         </main>
       </div>
 
-      {/* Global Quick Search Modal */}
-      <QuickSearchModal
-        isOpen={showQuickSearch}
-        onClose={() => setShowQuickSearch(false)}
-        db={db}
-        onSelectProduct={(pId) => {
-          const prod = db.products.find(p => p.id === pId);
-          setProductModalState({ isOpen: true, product: prod });
-        }}
-        onSelectCustomer={() => navigateToPage('customers')}
-        onSelectSupplier={() => navigateToPage('suppliers')}
-        onSelectInvoice={(inv) => setPreviewInvoice(inv)}
-      />
+      {/* Global Quick Search Modal (mounted lazily only when opened) */}
+      {showQuickSearch && (
+        <Suspense fallback={null}>
+          <QuickSearchModal
+            isOpen={showQuickSearch}
+            onClose={() => setShowQuickSearch(false)}
+            db={db}
+            onSelectProduct={(pId) => {
+              const prod = db.products.find(p => p.id === pId);
+              setProductModalState({ isOpen: true, product: prod });
+            }}
+            onSelectCustomer={() => navigateToPage('customers')}
+            onSelectSupplier={() => navigateToPage('suppliers')}
+            onSelectInvoice={(inv) => setPreviewInvoice(inv)}
+          />
+        </Suspense>
+      )}
 
-      {/* Reusable Product Add/Edit Modal */}
-      <ProductModal
-        isOpen={productModalState.isOpen}
-        onClose={() => setProductModalState({ isOpen: false, product: null })}
-        product={productModalState.product}
-        db={db}
-        onUpdateDb={handleUpdateDb}
-        activeBranchId={activeBranchId}
-      />
+      {/* Reusable Product Add/Edit Modal (mounted lazily only when opened) */}
+      {productModalState.isOpen && (
+        <Suspense fallback={null}>
+          <ProductModal
+            isOpen={productModalState.isOpen}
+            onClose={() => setProductModalState({ isOpen: false, product: null })}
+            product={productModalState.product}
+            db={db}
+            onUpdateDb={handleUpdateDb}
+            activeBranchId={activeBranchId}
+          />
+        </Suspense>
+      )}
 
-      {/* Professional Invoice Preview & Print Modal */}
-      <InvoicePrintModal
-        invoice={previewInvoice}
-        settings={db.settings}
-        branches={db.branches}
-        parties={[...(db.customers || []), ...(db.suppliers || [])]}
-        autoPrint={previewAutoPrint}
-        onClose={() => {
-          setPreviewInvoice(null);
-          setPreviewAutoPrint(false);
-        }}
-      />
+      {/* Professional Invoice Preview & Print Modal (loads PDF engine lazily only when printing/previewing) */}
+      {previewInvoice && (
+        <Suspense fallback={null}>
+          <InvoicePrintModal
+            invoice={previewInvoice}
+            settings={db.settings}
+            branches={db.branches}
+            parties={[...(db.customers || []), ...(db.suppliers || [])]}
+            autoPrint={previewAutoPrint}
+            onClose={() => {
+              setPreviewInvoice(null);
+              setPreviewAutoPrint(false);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Google Drive Cloud Backup & Restore Modal */}
-      <GoogleDriveBackupModal
-        isOpen={showDriveBackupModal}
-        onClose={() => setShowDriveBackupModal(false)}
-        db={db}
-        onRestoreDb={(restored) => {
-          handleUpdateDb(restored);
-        }}
-      />
+      {showDriveBackupModal && (
+        <Suspense fallback={null}>
+          <GoogleDriveBackupModal
+            isOpen={showDriveBackupModal}
+            onClose={() => setShowDriveBackupModal(false)}
+            db={db}
+            onRestoreDb={(restored) => {
+              handleUpdateDb(restored);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Full-Screen / Modal Login Page (Manual & Google Sign-in) */}
       {showLoginView && (
-        <div className="fixed inset-0 z-50 overflow-y-auto">
-          <LoginView
-            settings={db.settings}
-            users={db.users}
-            canCancel={!!authSession}
-            onCancel={() => {
-              if (authSession) setShowLoginView(false);
-            }}
-            onLoginSuccess={(session, tenantDb) => {
-              setAuthSession(session);
-              setShowLoginView(false);
+        <Suspense fallback={null}>
+          <div className="fixed inset-0 z-50 overflow-y-auto">
+            <LoginView
+              settings={db.settings}
+              users={db.users}
+              canCancel={!!authSession}
+              onCancel={() => {
+                if (authSession) setShowLoginView(false);
+              }}
+              onLoginSuccess={(session, tenantDb) => {
+                setAuthSession(session);
+                setShowLoginView(false);
 
-              const baseDb = tenantDb || (session.tenantId ? loadTenantDatabase(session.tenantId) : loadDatabase());
-              const sameCompany = normalizeCompanyCode(db.settings.companyCode) === normalizeCompanyCode(baseDb.settings?.companyCode);
-              const targetDb = sameCompany
-                ? mergeLocalAndCloudDb(db, baseDb, session.user)
-                : { ...baseDb, currentUser: session.user };
-              setDb(targetDb);
-              saveDatabase(targetDb);
-              if (isCompanyMawan(targetDb.settings?.companyCode)) {
-                pushDatabaseToCloud(targetDb, true);
-              }
+                const baseDb = tenantDb || (session.tenantId ? loadTenantDatabase(session.tenantId) : loadDatabase());
+                const sameCompany = normalizeCompanyCode(db.settings.companyCode) === normalizeCompanyCode(baseDb.settings?.companyCode);
+                const targetDb = sameCompany
+                  ? mergeLocalAndCloudDb(db, baseDb, session.user)
+                  : { ...baseDb, currentUser: session.user };
+                handleUpdateDb(targetDb);
 
-              if (session.branchId) {
-                setActiveBranchId(session.branchId);
-              } else if (session.user.branchId) {
-                setActiveBranchId(session.user.branchId);
-              }
-              if (!canUserAccessPage(session.user, currentPage)) {
-                setCurrentPage('dashboard');
-              }
-            }}
-          />
-        </div>
+                if (session.branchId) {
+                  setActiveBranchId(session.branchId);
+                } else if (session.user.branchId) {
+                  setActiveBranchId(session.user.branchId);
+                }
+                if (!canUserAccessPage(session.user, currentPage)) {
+                  setCurrentPage('dashboard');
+                }
+              }}
+            />
+          </div>
+        </Suspense>
       )}
 
       {/* Branch PIN Security & Headquarters Isolation Modal */}
-      <BranchPinModal
-        isOpen={!!branchPinTarget}
-        targetBranch={branchPinTarget}
-        onConfirm={() => {
-          if (branchPinTarget) {
-            setActiveBranchId(branchPinTarget.id);
-            setBranchPinTarget(null);
-          }
-        }}
-        onClose={() => setBranchPinTarget(null)}
-      />
+      {branchPinTarget && (
+        <Suspense fallback={null}>
+          <BranchPinModal
+            isOpen={!!branchPinTarget}
+            targetBranch={branchPinTarget}
+            onConfirm={() => {
+              if (branchPinTarget) {
+                setActiveBranchId(branchPinTarget.id);
+                setBranchPinTarget(null);
+              }
+            }}
+            onClose={() => setBranchPinTarget(null)}
+          />
+        </Suspense>
+      )}
 
       {/* Realtime Instant Live Movement Sync Toast Notification (relocated to compact non-blocking top slot) */}
       {liveSyncNotification && (

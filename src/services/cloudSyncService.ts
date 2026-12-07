@@ -163,16 +163,76 @@ function isPermissionDeniedError(err: unknown): boolean {
   return code === 'permission-denied' || /insufficient permissions|permission[- ]denied/i.test(msg);
 }
 
+const PENDING_SYNC_KEY_PREFIX = 'hesabaty_pending_sync_';
+
+export function isBrowserOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+export interface PendingSyncRecord {
+  pending: boolean;
+  seq: number;
+  updatedAt: number;
+}
+
+export function markCompanyPendingSync(companyCode: string | undefined, seq: number): void {
+  if (typeof localStorage === 'undefined') return;
+  const clean = normalizeCompanyCode(companyCode);
+  try {
+    const payload: PendingSyncRecord = { pending: true, seq, updatedAt: Date.now() };
+    localStorage.setItem(`${PENDING_SYNC_KEY_PREFIX}${clean}`, JSON.stringify(payload));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function clearCompanyPendingSync(companyCode: string | undefined, expectedSeq?: number): void {
+  if (typeof localStorage === 'undefined') return;
+  const clean = normalizeCompanyCode(companyCode);
+  const key = `${PENDING_SYNC_KEY_PREFIX}${clean}`;
+  try {
+    if (expectedSeq !== undefined) {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as PendingSyncRecord;
+        if (parsed && typeof parsed.seq === 'number' && parsed.seq > expectedSeq) {
+          return;
+        }
+      }
+    }
+    localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+export function hasCompanyPendingSync(companyCode: string | undefined): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  const clean = normalizeCompanyCode(companyCode);
+  try {
+    const raw = localStorage.getItem(`${PENDING_SYNC_KEY_PREFIX}${clean}`);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as PendingSyncRecord;
+    return Boolean(parsed?.pending);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Validates initial Firestore server connectivity on startup
  */
 export async function testFirestoreConnection(): Promise<boolean> {
+  if (isBrowserOffline()) {
+    updateSyncState({ status: 'offline' });
+    return false;
+  }
   try {
-    await getDocFromServer(doc(firestore, 'test', 'connection'));
+    await withTimeout(getDocFromServer(doc(firestore, 'test', 'connection')), 5000);
     return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration (client is offline).');
+      updateSyncState({ status: 'offline' });
       return false;
     }
     if (isPermissionDeniedError(error)) {
@@ -360,7 +420,7 @@ export interface CloudSyncState {
 }
 
 let syncState: CloudSyncState = {
-  status: 'connected',
+  status: isBrowserOffline() ? 'offline' : 'connected',
   lastSyncedAt: Date.now(),
   lastUpdatedBy: 'النظام'
 };
@@ -382,6 +442,17 @@ export function subscribeToSyncStatus(listener: (state: CloudSyncState) => void)
 function updateSyncState(partial: Partial<CloudSyncState>) {
   syncState = { ...syncState, ...partial };
   statusListeners.forEach(fn => fn(syncState));
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('offline', () => {
+    updateSyncState({ status: 'offline' });
+  });
+  window.addEventListener('online', () => {
+    if (syncState.status === 'offline') {
+      updateSyncState({ status: 'connected' });
+    }
+  });
 }
 
 let syncDebounceTimer: any = null;
@@ -554,6 +625,7 @@ async function reassembleFromManifestDoc(docVal: any, fallbackCode: string): Pro
  * Checks lightweight manifest timestamp in Firestore to avoid redundant full downloads during background polling
  */
 export async function getCloudLatestTimestamp(companyCode?: string): Promise<number> {
+  if (isBrowserOffline()) return 0;
   const clean = normalizeCompanyCode(companyCode);
   try {
     const snap = await withTimeout(getDoc(doc(firestore, SYNC_DOC_PATH, `company_${clean}`)), 5000);
@@ -593,7 +665,7 @@ export async function pushDatabaseToCloud(db: AccountingDB, immediate: boolean =
     deletedSet
   );
 
-  // Broadcast locally across browser tabs in 0ms
+  // Broadcast locally across browser tabs in 0ms (works 100% offline too)
   if (localBroadcastChannel) {
     try {
       if ((cleanDb.invoices?.length || 0) <= 2000) {
@@ -609,6 +681,12 @@ export async function pushDatabaseToCloud(db: AccountingDB, immediate: boolean =
     } catch {
       // ignore if oversized for channel
     }
+  }
+
+  // Fast-fail cleanly when browser is offline without waiting for Firestore timeouts
+  if (isBrowserOffline()) {
+    updateSyncState({ status: 'offline' });
+    return false;
   }
 
   const executePushForDb = async (targetDb: AccountingDB): Promise<boolean> => {
@@ -965,6 +1043,10 @@ export function isCloudPushInFlight(): boolean {
  * Fetch latest database from Cloud Firestore for a specific company code (transparently supports sharded & legacy docs)
  */
 export async function fetchDatabaseFromCloud(companyCode?: string): Promise<AccountingDB | null> {
+  if (isBrowserOffline()) {
+    updateSyncState({ status: 'offline' });
+    return null;
+  }
   const clean = normalizeCompanyCode(companyCode);
   try {
     let specificDb: AccountingDB | null = null;
@@ -1069,7 +1151,8 @@ export async function fetchCompanyUsersAndBranchesByCode(codeOrId: string): Prom
   const clean = normalizeCompanyCode(codeOrId);
   const rawClean = codeOrId.trim();
 
-  try {
+  if (!isBrowserOffline()) {
+    try {
     let cloudDb: AccountingDB | null = null;
 
     const specificRef = doc(firestore, SYNC_DOC_PATH, `company_${clean}`);
@@ -1112,6 +1195,7 @@ export async function fetchCompanyUsersAndBranchesByCode(codeOrId: string): Prom
     }
   } catch (err) {
     console.warn('Cloud query warning for company code:', err);
+  }
   }
 
   try {

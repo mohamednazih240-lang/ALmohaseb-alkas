@@ -27,6 +27,8 @@ import {
   calculateFinancialSummary,
   calculateCustomerBalance,
   calculateSupplierBalance,
+  calculateAllCustomerBalancesMap,
+  calculateAllSupplierBalancesMap,
   getProductForBranch,
   buildProductFifoLedger,
   isVoucherLinkedToInvoice,
@@ -96,6 +98,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ db, activeBranchId, on
   const branchParam = selectedBranchId === 'all' ? undefined : selectedBranchId;
   const summary = useMemo(() => calculateFinancialSummary(db, branchParam), [db, branchParam]);
   const fifoLedger = useMemo(() => buildProductFifoLedger(db, branchParam), [db, branchParam]);
+  const customerBalancesMap = useMemo(
+    () => (activeReportTab === 'receivables' ? calculateAllCustomerBalancesMap(db, branchParam) : new Map<string, number>()),
+    [activeReportTab, db, branchParam]
+  );
+  const supplierBalancesMap = useMemo(
+    () => (activeReportTab === 'payables' ? calculateAllSupplierBalancesMap(db, branchParam) : new Map<string, number>()),
+    [activeReportTab, db, branchParam]
+  );
 
   // Filtered sales and purchases (memoized, strictly excluding quotes, orders, and return invoices)
   const filteredSales = useMemo(
@@ -1591,7 +1601,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ db, activeBranchId, on
       {activeReportTab === 'receivables' && (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
           {db.customers.map(c => {
-            const bal = calculateCustomerBalance(db, c.id, branchParam);
+            const bal = customerBalancesMap.get(c.id) ?? 0;
             const isOverLimit = (c.creditLimit || 0) > 0 && bal > (c.creditLimit || 0);
 
             return (
@@ -1629,7 +1639,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ db, activeBranchId, on
       {activeReportTab === 'payables' && (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
           {db.suppliers.map(s => {
-            const bal = calculateSupplierBalance(db, s.id, branchParam);
+            const bal = supplierBalancesMap.get(s.id) ?? 0;
 
             return (
               <div key={s.id} className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs hover:shadow-xs transition-all space-y-2.5">

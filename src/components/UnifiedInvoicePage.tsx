@@ -54,6 +54,8 @@ import {
   getTodayDate,
   calculateCustomerBalance,
   calculateSupplierBalance,
+  calculateAllCustomerBalancesMap,
+  calculateAllSupplierBalancesMap,
   createInvoiceJournal,
   logAudit,
   getProductForBranch,
@@ -155,30 +157,47 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     [db, invoiceBranchId, editingInvoice?.id]
   );
 
-  // Company-wide chronological FIFO ledger fallback for authoritative last purchase price across branches
+  // Company-wide chronological FIFO ledger fallback (reuse liveFifoLedger directly for single-branch companies)
+  const isSingleBranch = (db.branches || []).length <= 1;
   const globalFifoLedger = useMemo(
-    () => buildProductFifoLedger(db, undefined, editingInvoice?.id),
-    [db, editingInvoice?.id]
+    () => (isSingleBranch ? liveFifoLedger : buildProductFifoLedger(db, undefined, editingInvoice?.id)),
+    [isSingleBranch, liveFifoLedger, db, editingInvoice?.id]
   );
+
+  // O(1) precomputed activity index so search dropdowns never re-scan stockMovements/invoices per candidate keystroke
+  const ledgerActivityIndex = useMemo(() => {
+    const ids = new Set<string>();
+    const norms = new Set<string>();
+    const movements = db.stockMovements || [];
+    for (let i = 0; i < movements.length; i++) {
+      const sm = movements[i];
+      if (!invoiceBranchId || !sm.branchId || sm.branchId === invoiceBranchId || invoiceBranchId === 'br_main' || sm.branchId === 'br_mawan') {
+        if (sm.productId) ids.add(sm.productId);
+        if (sm.productName) norms.add(normalizeArabicText(sm.productName));
+      }
+    }
+    const invoices = db.invoices || [];
+    for (let i = 0; i < invoices.length; i++) {
+      const inv = invoices[i];
+      if (inv.invoiceKind === 'quote' || inv.id === editingInvoice?.id) continue;
+      const items = inv.items || [];
+      for (let j = 0; j < items.length; j++) {
+        const it = items[j];
+        if (it.productId) ids.add(it.productId);
+        if (it.productName) norms.add(normalizeArabicText(it.productName));
+      }
+    }
+    return { ids, norms };
+  }, [db.stockMovements, db.invoices, invoiceBranchId, editingInvoice?.id]);
 
   const getTrueRemainingStock = (prod: Product): number => {
     const summary = liveFifoLedger.getProductSummary(prod.id, prod.name);
     const bp = getProductForBranch(prod, invoiceBranchId);
-    const normProd = normalizeArabicText(prod.name);
     const hasLedgerActivity =
       summary.purchasesCount > 0 ||
       summary.onHandQty !== 0 ||
-      db.stockMovements.some(
-        sm =>
-          (sm.productId === prod.id || normalizeArabicText(sm.productName) === normProd) &&
-          (!invoiceBranchId || !sm.branchId || sm.branchId === invoiceBranchId || invoiceBranchId === 'br_main' || sm.branchId === 'br_mawan')
-      ) ||
-      db.invoices.some(
-        inv =>
-          inv.invoiceKind !== 'quote' &&
-          inv.id !== editingInvoice?.id &&
-          inv.items?.some(it => it.productId === prod.id || normalizeArabicText(it.productName) === normProd)
-      );
+      ledgerActivityIndex.ids.has(prod.id) ||
+      ledgerActivityIndex.norms.has(normalizeArabicText(prod.name));
 
     return roundQty(hasLedgerActivity ? summary.onHandQty : (Number(bp.currentQty) || 0));
   };
@@ -743,11 +762,12 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
       };
       localStorage.setItem(`hesabaty_draft_${mode}`, JSON.stringify(draftObj));
       localStorage.setItem('hesabaty_last_uncommitted_invoice', JSON.stringify(draftObj));
-    }, 400);
+    }, 600);
 
     return () => clearTimeout(timer);
   }, [
     editingInvoice,
+    editingQuote,
     mode,
     invNum,
     invDate,
@@ -915,6 +935,28 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     () => Array.from(new Set(db.products.map(p => p.category || 'عامة'))).filter(Boolean),
     [db.products]
   );
+
+  // Filtered dropdown parties & O(1) balances computed lazily ONLY when dropdown is open
+  const filteredDropdownParties = useMemo(() => {
+    if (!showCustDropdown) return [];
+    const q = custSearchInput.trim().toLowerCase();
+    if (!q || q === 'نقدي' || q === 'عميل نقدي' || q === 'مورد نقدي') return partiesList;
+    return partiesList.filter(p => (
+      p.name.toLowerCase().includes(q) ||
+      (p.code && p.code.toLowerCase().includes(q)) ||
+      (p.phone && p.phone.includes(q)) ||
+      (p.company && p.company.toLowerCase().includes(q)) ||
+      (p.address && p.address.toLowerCase().includes(q)) ||
+      (p.taxNumber && p.taxNumber.includes(q))
+    ));
+  }, [showCustDropdown, partiesList, custSearchInput]);
+
+  const dropdownPartyBalances = useMemo(() => {
+    if (!showCustDropdown) return new Map<string, number>();
+    return theme.partyRole === 'customer'
+      ? calculateAllCustomerBalancesMap(db)
+      : calculateAllSupplierBalancesMap(db);
+  }, [showCustDropdown, theme.partyRole, db]);
 
   // Synchronize customer/supplier code, name, and phone with Western digit conversion
   const syncCustomerInput = (type: 'code' | 'name' | 'phone', rawVal: string) => {
@@ -2966,12 +3008,13 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     setIsSavingInvoice(false);
   };
 
-  // Current balance display of selected party
-  const partyBalance = selectedParty
-    ? (theme.partyRole === 'customer'
-        ? calculateCustomerBalance(db, selectedParty.id)
-        : calculateSupplierBalance(db, selectedParty.id))
-    : 0;
+  // Current balance display of selected party (memoized so typing in item inputs never re-scans ledgers)
+  const partyBalance = useMemo(() => {
+    if (!selectedParty) return 0;
+    return theme.partyRole === 'customer'
+      ? calculateCustomerBalance(db, selectedParty.id)
+      : calculateSupplierBalance(db, selectedParty.id);
+  }, [db, selectedParty, theme.partyRole]);
 
   return (
     <div className="w-full flex justify-center p-0 transition-all select-none">
@@ -3163,18 +3206,10 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
               <input
                 type="text"
                 value={custCode}
-                list="custCodeList"
                 placeholder="الكود..."
                 onChange={e => syncCustomerInput('code', e.target.value)}
                 className="w-full min-w-0 px-1.5 py-0.5 border border-slate-300 rounded text-[9px] bg-white font-bold h-[22px]"
               />
-              <datalist id="custCodeList">
-                {partiesList.map(p => (
-                  <option key={p.id} value={p.code || p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </datalist>
             </div>
 
             <div className="flex flex-col gap-0.5 relative col-span-9 sm:col-span-4 min-w-0">
@@ -3197,7 +3232,6 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
                 <input
                   type="text"
                   value={custSearchInput}
-                  list="custNameList"
                   placeholder="ابحث بالاسم أو احذف نقدي لكتابة اسم الشركة..."
                   onFocus={() => setShowCustDropdown(true)}
                   onChange={e => {
@@ -3206,13 +3240,6 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
                   }}
                   className="w-full pl-6 pr-1.5 py-0.5 border border-slate-300 rounded text-[9px] bg-white font-bold h-[22px] focus:ring-1 focus:ring-emerald-500"
                 />
-                <datalist id="custNameList">
-                  {partiesList.map(p => (
-                    <option key={p.id} value={p.name}>
-                      {p.code ? `[${p.code}]` : ''}
-                    </option>
-                  ))}
-                </datalist>
                 {custSearchInput.length > 0 && (
                   <button
                     type="button"
@@ -3327,13 +3354,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
                     const isSearching = q.length > 0 && q !== 'نقدي' && q !== 'عميل نقدي' && q !== 'مورد نقدي';
                     if (!isSearching) return null;
 
-                    const matchCount = partiesList.filter(p => (
-                      p.name.toLowerCase().includes(q) ||
-                      (p.code && p.code.toLowerCase().includes(q)) ||
-                      (p.phone && p.phone.includes(q)) ||
-                      (p.company && p.company.toLowerCase().includes(q)) ||
-                      (p.taxNumber && p.taxNumber.includes(q))
-                    )).length;
+                    const matchCount = filteredDropdownParties.length;
 
                     return (
                       <div className="p-2 bg-emerald-50 border-b border-emerald-200 flex flex-col sm:flex-row items-center justify-between gap-1.5 shrink-0">
@@ -3360,23 +3381,8 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
 
                   {/* 4. Scrollable Dynamic Results List */}
                   <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain divide-y divide-slate-100 p-1 pb-20 sm:pb-2">
-                    {partiesList
-                      .filter(p => {
-                        const q = custSearchInput.trim().toLowerCase();
-                        if (!q || q === 'نقدي' || q === 'عميل نقدي' || q === 'مورد نقدي') return true;
-                        return (
-                          p.name.toLowerCase().includes(q) ||
-                          (p.code && p.code.toLowerCase().includes(q)) ||
-                          (p.phone && p.phone.includes(q)) ||
-                          (p.company && p.company.toLowerCase().includes(q)) ||
-                          (p.address && p.address.toLowerCase().includes(q)) ||
-                          (p.taxNumber && p.taxNumber.includes(q))
-                        );
-                      })
-                      .map(p => {
-                        const bal = theme.partyRole === 'customer'
-                          ? calculateCustomerBalance(db, p.id)
-                          : calculateSupplierBalance(db, p.id);
+                    {filteredDropdownParties.map(p => {
+                        const bal = dropdownPartyBalances.get(p.id) || 0;
                         return (
                           <div
                             key={p.id}
@@ -3429,18 +3435,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
                         );
                       })}
 
-                    {partiesList.filter(p => {
-                      const q = custSearchInput.trim().toLowerCase();
-                      if (!q || q === 'نقدي' || q === 'عميل نقدي' || q === 'مورد نقدي') return true;
-                      return (
-                        p.name.toLowerCase().includes(q) ||
-                        (p.code && p.code.toLowerCase().includes(q)) ||
-                        (p.phone && p.phone.includes(q)) ||
-                        (p.company && p.company.toLowerCase().includes(q)) ||
-                        (p.address && p.address.toLowerCase().includes(q)) ||
-                        (p.taxNumber && p.taxNumber.includes(q))
-                      );
-                    }).length === 0 && (
+                    {filteredDropdownParties.length === 0 && (
                       <div className="p-6 text-center text-slate-500 text-xs flex flex-col items-center gap-3">
                         <Building2 className="w-8 h-8 text-slate-300" />
                         <span>لا توجد شركة أو مورد مسجل بهذا الاسم: «{custSearchInput}»</span>
@@ -3465,7 +3460,6 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
               <input
                 type="text"
                 value={custPhone}
-                list="custPhoneList"
                 placeholder="ابحث برقم الهاتف..."
                 onFocus={() => setShowPhoneDropdown(true)}
                 onChange={e => {
@@ -3474,13 +3468,6 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
                 }}
                 className="w-full min-w-0 px-1.5 py-0.5 border border-slate-300 rounded text-[9px] bg-white font-mono h-[22px]"
               />
-              <datalist id="custPhoneList">
-                {partiesList.filter(p => p.phone).map(p => (
-                  <option key={p.id} value={p.phone}>
-                    {p.name}
-                  </option>
-                ))}
-              </datalist>
               {showPhoneDropdown && (
                 <>
                   <div className="fixed inset-0 z-[105] bg-black/45" onClick={() => setShowPhoneDropdown(false)} />

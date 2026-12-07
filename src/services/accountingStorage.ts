@@ -98,11 +98,27 @@ export const REOPENED_CLOSING_IDS = new Set<string>([
   'cls_mwjszie2_9zsb7'
 ]);
 
-function openIndexedDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') {
-      return reject(new Error('IndexedDB not supported in this environment'));
+export function cloneDb<T>(obj: T): T {
+  try {
+    if (typeof structuredClone === 'function') {
+      return structuredClone(obj);
     }
+  } catch {
+    // Fallback below if non-cloneable property exists
+  }
+  return JSON.parse(JSON.stringify(obj)) as T;
+}
+
+let cachedIdbPromise: Promise<IDBDatabase> | null = null;
+
+function openIndexedDB(): Promise<IDBDatabase> {
+  if (typeof indexedDB === 'undefined') {
+    return Promise.reject(new Error('IndexedDB not supported in this environment'));
+  }
+  if (cachedIdbPromise) {
+    return cachedIdbPromise;
+  }
+  cachedIdbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(IDB_NAME, 1);
     request.onupgradeneeded = () => {
       const idb = request.result;
@@ -110,9 +126,23 @@ function openIndexedDB(): Promise<IDBDatabase> {
         idb.createObjectStore(IDB_STORE);
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const idb = request.result;
+      idb.onclose = () => {
+        cachedIdbPromise = null;
+      };
+      idb.onversionchange = () => {
+        try { idb.close(); } catch {}
+        cachedIdbPromise = null;
+      };
+      resolve(idb);
+    };
+    request.onerror = () => {
+      cachedIdbPromise = null;
+      reject(request.error);
+    };
   });
+  return cachedIdbPromise;
 }
 
 /**
@@ -131,6 +161,7 @@ export async function saveToIndexedDB(db: AccountingDB, customKey?: string): Pro
       tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
     });
   } catch (e) {
+    cachedIdbPromise = null;
     console.warn('IndexedDB write notice:', e);
   }
 }
@@ -150,6 +181,7 @@ export async function loadFromIndexedDB(customKey?: string): Promise<AccountingD
       req.onerror = () => resolve(null);
     });
   } catch {
+    cachedIdbPromise = null;
     return null;
   }
 }
@@ -2824,8 +2856,11 @@ export function loadTenantDatabase(tenantId: string): AccountingDB {
       }
     });
 
-    // Save back sanitized database
-    saveTenantDatabase(normalizedTenantId, parsed);
+    // Only re-save during load if structure actually changed (prevents heavy synchronous stringify on every app launch)
+    const needsAccountPatch = parsed.accounts.some((a: Account) => !currentAccountIds.has(a.id));
+    if (needsAccountPatch) {
+      saveTenantDatabase(normalizedTenantId, parsed);
+    }
     return parsed;
   } catch (err) {
     console.error(`Failed to load tenant database for ${tenantId}:`, err);
@@ -2833,6 +2868,57 @@ export function loadTenantDatabase(tenantId: string): AccountingDB {
     saveTenantDatabase(normalizedTenantId, initial);
     return initial;
   }
+}
+
+const pendingLocalStorageMirrors = new Map<string, AccountingDB>();
+let localStorageMirrorTimer: ReturnType<typeof setTimeout> | null = null;
+let unloadMirrorListenerBound = false;
+
+function writeLocalStorageMirrorNow(storageKey: string, db: AccountingDB): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if ((db.invoices?.length || 0) <= 1200) {
+      const json = JSON.stringify(db);
+      if (json.length < 3_500_000) {
+        localStorage.setItem(storageKey, json);
+      }
+    }
+  } catch (err) {
+    console.warn('localStorage size limit reached, data safely in IndexedDB:', err);
+  }
+}
+
+function flushAllPendingLocalStorageMirrors(): void {
+  if (localStorageMirrorTimer) {
+    clearTimeout(localStorageMirrorTimer);
+    localStorageMirrorTimer = null;
+  }
+  if (pendingLocalStorageMirrors.size === 0) return;
+  const entries = Array.from(pendingLocalStorageMirrors.entries());
+  pendingLocalStorageMirrors.clear();
+  for (const [k, d] of entries) {
+    writeLocalStorageMirrorNow(k, d);
+  }
+}
+
+function scheduleLocalStorageMirror(storageKey: string, db: AccountingDB): void {
+  if (typeof localStorage === 'undefined') return;
+  if (typeof window === 'undefined') {
+    writeLocalStorageMirrorNow(storageKey, db);
+    return;
+  }
+  if (!unloadMirrorListenerBound) {
+    unloadMirrorListenerBound = true;
+    window.addEventListener('pagehide', flushAllPendingLocalStorageMirrors);
+    window.addEventListener('beforeunload', flushAllPendingLocalStorageMirrors);
+  }
+  pendingLocalStorageMirrors.set(storageKey, db);
+  if (localStorageMirrorTimer) {
+    clearTimeout(localStorageMirrorTimer);
+  }
+  localStorageMirrorTimer = setTimeout(() => {
+    flushAllPendingLocalStorageMirrors();
+  }, 180);
 }
 
 /**
@@ -2845,20 +2931,11 @@ export function saveTenantDatabase(tenantId: string, db: AccountingDB): void {
   // Persist tiny company logo cache independently so it never gets dropped by 3.5MB / 5MB localStorage limits
   cacheCompanyLogoLocally(db.settings?.companyCode, db.settings?.logo || '', db.settings?.logoRemovedAt);
 
-  // Asynchronously store full database in IndexedDB (supports millions of records & gigabytes)
-  saveToIndexedDB(db, idbKey);
+  // Asynchronously store full database in IndexedDB immediately (non-blocking structured write)
+  void saveToIndexedDB(db, idbKey);
 
-  try {
-    // Only cache in localStorage when compact enough (< 3.5MB) to prevent quota lockups & UI lag at high scale
-    if ((db.invoices?.length || 0) <= 1200) {
-      const json = JSON.stringify(db);
-      if (json.length < 3_500_000) {
-        localStorage.setItem(storageKey, json);
-      }
-    }
-  } catch (err) {
-    console.warn(`localStorage size limit reached for tenant ${tenantId}, data safely in IndexedDB:`, err);
-  }
+  // Coalesce heavy synchronous JSON.stringify/localStorage write off the hot interaction path (flushed on unload)
+  scheduleLocalStorageMirror(storageKey, db);
 }
 
 export function loadDatabase(): AccountingDB {
@@ -2918,29 +2995,17 @@ export function loadDatabase(): AccountingDB {
 }
 
 export function saveDatabase(db: AccountingDB): void {
-  cacheCompanyLogoLocally(db.settings?.companyCode, db.settings?.logo || '', db.settings?.logoRemovedAt);
-
   const activeTenantId = getActiveTenantId();
   if (activeTenantId) {
     saveTenantDatabase(activeTenantId, db);
+    return;
   }
 
-  // Always save full database to IndexedDB (scalable to millions of invoices)
-  saveToIndexedDB(db, IDB_KEY);
+  cacheCompanyLogoLocally(db.settings?.companyCode, db.settings?.logo || '', db.settings?.logoRemovedAt);
 
-  // Avoid writing a second full copy to localStorage when tenant key already stores it (prevents 5MB origin QuotaExceededError)
-  if (!activeTenantId) {
-    try {
-      if ((db.invoices?.length || 0) <= 1200) {
-        const json = JSON.stringify(db);
-        if (json.length < 3_500_000) {
-          localStorage.setItem(STORAGE_KEY, json);
-        }
-      }
-    } catch (err) {
-      console.warn('localStorage limit notice (safely persisted in IndexedDB):', err);
-    }
-  }
+  // Store full database to IndexedDB when no active tenant is registered
+  void saveToIndexedDB(db, IDB_KEY);
+  scheduleLocalStorageMirror(STORAGE_KEY, db);
 }
 
 export function logAudit(db: AccountingDB, action: string, detail: string = ''): void {
@@ -2965,6 +3030,146 @@ export function isBranchMatch(itemBranchId?: string, targetBranchId?: string): b
 }
 
 /**
+ * Compute all customer balances in one O(I + V + R + C) pass for dashboards, reports & summaries
+ */
+export function calculateAllCustomerBalancesMap(db: AccountingDB, branchId?: string): Map<string, number> {
+  const balances = new Map<string, number>();
+  const customers = db.customers || [];
+  for (let i = 0; i < customers.length; i++) {
+    const c = customers[i];
+    balances.set(c.id, branchId ? 0 : (Number(c.openingBalance) || 0));
+  }
+
+  const allInvIds = new Set<string>();
+  const saleInvNumsByNum = new Map<string, Invoice[]>();
+  const invoices = db.invoices || [];
+  for (let i = 0; i < invoices.length; i++) {
+    const inv = invoices[i];
+    if (inv.id) allInvIds.add(inv.id);
+    if (inv.invoiceKind === 'quote' || (inv.invoiceKind as string) === 'order') continue;
+    if (inv.invoiceKind === 'sale_return' || inv.invoiceKind === 'purchase_return') continue;
+    if (inv.type === 'sale' || inv.invoiceKind === 'sale' || inv.invoiceKind === 'wholesale') {
+      if (inv.number) {
+        let bucket = saleInvNumsByNum.get(inv.number);
+        if (!bucket) {
+          bucket = [];
+          saleInvNumsByNum.set(inv.number, bucket);
+        }
+        bucket.push(inv);
+      }
+      if (inv.partyId && balances.has(inv.partyId) && isBranchMatch(inv.branchId, branchId)) {
+        balances.set(inv.partyId, balances.get(inv.partyId)! + (Number(inv.total) - Number(inv.paid)));
+      }
+    }
+  }
+
+  const vouchers = db.vouchers || [];
+  for (let i = 0; i < vouchers.length; i++) {
+    const v = vouchers[i];
+    if (v.type !== 'receipt' || !v.partyId || !balances.has(v.partyId)) continue;
+    let isInvoiceLinked = Boolean(v.isAutoFromInvoice || (v.invoiceId && allInvIds.has(v.invoiceId)));
+    if (!isInvoiceLinked && !v.invoiceId && v.referenceNumber) {
+      const candidates = saleInvNumsByNum.get(v.referenceNumber);
+      if (candidates) {
+        for (let j = 0; j < candidates.length; j++) {
+          const ci = candidates[j];
+          if (!v.partyId || !ci.partyId || ci.partyId === v.partyId) {
+            isInvoiceLinked = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!isInvoiceLinked && isBranchMatch(v.branchId, branchId)) {
+      balances.set(v.partyId, balances.get(v.partyId)! - Number(v.amount));
+    }
+  }
+
+  const returns = db.returns || [];
+  for (let i = 0; i < returns.length; i++) {
+    const r = returns[i];
+    if (r.type === 'sale' && r.partyId && r.paymentMethod === 'آجل' && balances.has(r.partyId) && isBranchMatch(r.branchId, branchId)) {
+      balances.set(r.partyId, balances.get(r.partyId)! - Number(r.total));
+    }
+  }
+
+  for (const [id, val] of balances.entries()) {
+    balances.set(id, roundMoney(val));
+  }
+  return balances;
+}
+
+/**
+ * Compute all supplier balances in one O(I + V + R + S) pass for dashboards, reports & summaries
+ */
+export function calculateAllSupplierBalancesMap(db: AccountingDB, branchId?: string): Map<string, number> {
+  const balances = new Map<string, number>();
+  const suppliers = db.suppliers || [];
+  for (let i = 0; i < suppliers.length; i++) {
+    const s = suppliers[i];
+    balances.set(s.id, branchId ? 0 : (Number(s.openingBalance) || 0));
+  }
+
+  const allInvIds = new Set<string>();
+  const purchInvNumsByNum = new Map<string, Invoice[]>();
+  const invoices = db.invoices || [];
+  for (let i = 0; i < invoices.length; i++) {
+    const inv = invoices[i];
+    if (inv.id) allInvIds.add(inv.id);
+    if (inv.invoiceKind === 'quote' || (inv.invoiceKind as string) === 'order') continue;
+    if (inv.invoiceKind === 'sale_return' || inv.invoiceKind === 'purchase_return') continue;
+    if (inv.type === 'purchase' || inv.invoiceKind === 'purchase') {
+      if (inv.number) {
+        let bucket = purchInvNumsByNum.get(inv.number);
+        if (!bucket) {
+          bucket = [];
+          purchInvNumsByNum.set(inv.number, bucket);
+        }
+        bucket.push(inv);
+      }
+      if (inv.partyId && balances.has(inv.partyId) && isBranchMatch(inv.branchId, branchId)) {
+        balances.set(inv.partyId, balances.get(inv.partyId)! + (Number(inv.total) - Number(inv.paid)));
+      }
+    }
+  }
+
+  const vouchers = db.vouchers || [];
+  for (let i = 0; i < vouchers.length; i++) {
+    const v = vouchers[i];
+    if (v.type !== 'payment' || !v.partyId || !balances.has(v.partyId)) continue;
+    let isInvoiceLinked = Boolean(v.isAutoFromInvoice || (v.invoiceId && allInvIds.has(v.invoiceId)));
+    if (!isInvoiceLinked && !v.invoiceId && v.referenceNumber) {
+      const candidates = purchInvNumsByNum.get(v.referenceNumber);
+      if (candidates) {
+        for (let j = 0; j < candidates.length; j++) {
+          const ci = candidates[j];
+          if (!v.partyId || !ci.partyId || ci.partyId === v.partyId) {
+            isInvoiceLinked = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!isInvoiceLinked && isBranchMatch(v.branchId, branchId)) {
+      balances.set(v.partyId, balances.get(v.partyId)! - Number(v.amount));
+    }
+  }
+
+  const returns = db.returns || [];
+  for (let i = 0; i < returns.length; i++) {
+    const r = returns[i];
+    if (r.type === 'purchase' && r.partyId && r.paymentMethod === 'آجل' && balances.has(r.partyId) && isBranchMatch(r.branchId, branchId)) {
+      balances.set(r.partyId, balances.get(r.partyId)! - Number(r.total));
+    }
+  }
+
+  for (const [id, val] of balances.entries()) {
+    balances.set(id, roundMoney(val));
+  }
+  return balances;
+}
+
+/**
  * Recalculate customer balance:
  * Opening balance + sum of unpaid sales (total - paid) - receipts - sale returns
  * Optionally filtered for a specific branch
@@ -2974,43 +3179,59 @@ export function calculateCustomerBalance(db: AccountingDB, customerId: string, b
   if (!cust) return 0;
   let balance = branchId ? 0 : (Number(cust.openingBalance) || 0);
 
-  // Add unpaid sale invoice portions (strictly excluding quotes, orders, and return invoices)
-  db.invoices.forEach(inv => {
-    if (inv.invoiceKind === 'quote' || (inv.invoiceKind as string) === 'order') return;
-    if (inv.invoiceKind === 'sale_return' || inv.invoiceKind === 'purchase_return') return;
-    if ((inv.type === 'sale' || inv.invoiceKind === 'sale' || inv.invoiceKind === 'wholesale') && inv.partyId === customerId) {
-      if (isBranchMatch(inv.branchId, branchId)) {
+  const partyVouchers = (db.vouchers || []).filter(v => v.type === 'receipt' && v.partyId === customerId);
+  const needsRefIndex = partyVouchers.some(v => !v.isAutoFromInvoice);
+  const allInvIds = needsRefIndex ? new Set<string>() : null;
+  const saleInvNumsByNum = needsRefIndex ? new Map<string, Invoice[]>() : null;
+
+  const invoices = db.invoices || [];
+  for (let i = 0; i < invoices.length; i++) {
+    const inv = invoices[i];
+    if (allInvIds && inv.id) allInvIds.add(inv.id);
+    if (inv.invoiceKind === 'quote' || (inv.invoiceKind as string) === 'order') continue;
+    if (inv.invoiceKind === 'sale_return' || inv.invoiceKind === 'purchase_return') continue;
+    if (inv.type === 'sale' || inv.invoiceKind === 'sale' || inv.invoiceKind === 'wholesale') {
+      if (saleInvNumsByNum && inv.number) {
+        let bucket = saleInvNumsByNum.get(inv.number);
+        if (!bucket) {
+          bucket = [];
+          saleInvNumsByNum.set(inv.number, bucket);
+        }
+        bucket.push(inv);
+      }
+      if (inv.partyId === customerId && isBranchMatch(inv.branchId, branchId)) {
         balance += (Number(inv.total) - Number(inv.paid));
       }
     }
-  });
+  }
 
-  // Subtract receipts (only standalone vouchers, as invoice remaining already deducts invoice.paid)
-  db.vouchers.forEach(v => {
-    if (v.type === 'receipt' && v.partyId === customerId) {
-      const isInvoiceLinked = Boolean(
-        v.isAutoFromInvoice ||
-        (v.invoiceId && db.invoices.some(i => i.id === v.invoiceId)) ||
-        (!v.invoiceId && v.referenceNumber && db.invoices.some(i => i.type === 'sale' && i.invoiceKind !== 'quote' && (i.invoiceKind as string) !== 'order' && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return' && i.number === v.referenceNumber && (!v.partyId || !i.partyId || i.partyId === v.partyId)))
-      );
-      if (!isInvoiceLinked) {
-        if (isBranchMatch(v.branchId, branchId)) {
-          balance -= Number(v.amount);
+  for (let i = 0; i < partyVouchers.length; i++) {
+    const v = partyVouchers[i];
+    let isInvoiceLinked = Boolean(v.isAutoFromInvoice || (v.invoiceId && allInvIds?.has(v.invoiceId)));
+    if (!isInvoiceLinked && !v.invoiceId && v.referenceNumber && saleInvNumsByNum) {
+      const candidates = saleInvNumsByNum.get(v.referenceNumber);
+      if (candidates) {
+        for (let j = 0; j < candidates.length; j++) {
+          const ci = candidates[j];
+          if (!v.partyId || !ci.partyId || ci.partyId === v.partyId) {
+            isInvoiceLinked = true;
+            break;
+          }
         }
       }
     }
-  });
-
-  // Subtract sale returns
-  db.returns.forEach(r => {
-    if (r.type === 'sale' && r.partyId === customerId) {
-      if (r.paymentMethod === 'آجل') {
-        if (isBranchMatch(r.branchId, branchId)) {
-          balance -= Number(r.total);
-        }
-      }
+    if (!isInvoiceLinked && isBranchMatch(v.branchId, branchId)) {
+      balance -= Number(v.amount);
     }
-  });
+  }
+
+  const returns = db.returns || [];
+  for (let i = 0; i < returns.length; i++) {
+    const r = returns[i];
+    if (r.type === 'sale' && r.partyId === customerId && r.paymentMethod === 'آجل' && isBranchMatch(r.branchId, branchId)) {
+      balance -= Number(r.total);
+    }
+  }
 
   return roundMoney(balance);
 }
@@ -3025,43 +3246,59 @@ export function calculateSupplierBalance(db: AccountingDB, supplierId: string, b
   if (!supp) return 0;
   let balance = branchId ? 0 : (Number(supp.openingBalance) || 0);
 
-  // Add unpaid purchase invoice portions (strictly excluding quotes, orders, and return invoices)
-  db.invoices.forEach(inv => {
-    if (inv.invoiceKind === 'quote' || (inv.invoiceKind as string) === 'order') return;
-    if (inv.invoiceKind === 'sale_return' || inv.invoiceKind === 'purchase_return') return;
-    if ((inv.type === 'purchase' || inv.invoiceKind === 'purchase') && inv.partyId === supplierId) {
-      if (isBranchMatch(inv.branchId, branchId)) {
+  const partyVouchers = (db.vouchers || []).filter(v => v.type === 'payment' && v.partyId === supplierId);
+  const needsRefIndex = partyVouchers.some(v => !v.isAutoFromInvoice);
+  const allInvIds = needsRefIndex ? new Set<string>() : null;
+  const purchInvNumsByNum = needsRefIndex ? new Map<string, Invoice[]>() : null;
+
+  const invoices = db.invoices || [];
+  for (let i = 0; i < invoices.length; i++) {
+    const inv = invoices[i];
+    if (allInvIds && inv.id) allInvIds.add(inv.id);
+    if (inv.invoiceKind === 'quote' || (inv.invoiceKind as string) === 'order') continue;
+    if (inv.invoiceKind === 'sale_return' || inv.invoiceKind === 'purchase_return') continue;
+    if (inv.type === 'purchase' || inv.invoiceKind === 'purchase') {
+      if (purchInvNumsByNum && inv.number) {
+        let bucket = purchInvNumsByNum.get(inv.number);
+        if (!bucket) {
+          bucket = [];
+          purchInvNumsByNum.set(inv.number, bucket);
+        }
+        bucket.push(inv);
+      }
+      if (inv.partyId === supplierId && isBranchMatch(inv.branchId, branchId)) {
         balance += (Number(inv.total) - Number(inv.paid));
       }
     }
-  });
+  }
 
-  // Subtract payments (only standalone vouchers, as invoice remaining already deducts invoice.paid)
-  db.vouchers.forEach(v => {
-    if (v.type === 'payment' && v.partyId === supplierId) {
-      const isInvoiceLinked = Boolean(
-        v.isAutoFromInvoice ||
-        (v.invoiceId && db.invoices.some(i => i.id === v.invoiceId)) ||
-        (!v.invoiceId && v.referenceNumber && db.invoices.some(i => i.type === 'purchase' && i.invoiceKind !== 'quote' && (i.invoiceKind as string) !== 'order' && i.invoiceKind !== 'sale_return' && i.invoiceKind !== 'purchase_return' && i.number === v.referenceNumber && (!v.partyId || !i.partyId || i.partyId === v.partyId)))
-      );
-      if (!isInvoiceLinked) {
-        if (isBranchMatch(v.branchId, branchId)) {
-          balance -= Number(v.amount);
+  for (let i = 0; i < partyVouchers.length; i++) {
+    const v = partyVouchers[i];
+    let isInvoiceLinked = Boolean(v.isAutoFromInvoice || (v.invoiceId && allInvIds?.has(v.invoiceId)));
+    if (!isInvoiceLinked && !v.invoiceId && v.referenceNumber && purchInvNumsByNum) {
+      const candidates = purchInvNumsByNum.get(v.referenceNumber);
+      if (candidates) {
+        for (let j = 0; j < candidates.length; j++) {
+          const ci = candidates[j];
+          if (!v.partyId || !ci.partyId || ci.partyId === v.partyId) {
+            isInvoiceLinked = true;
+            break;
+          }
         }
       }
     }
-  });
-
-  // Subtract purchase returns
-  db.returns.forEach(r => {
-    if (r.type === 'purchase' && r.partyId === supplierId) {
-      if (r.paymentMethod === 'آجل') {
-        if (isBranchMatch(r.branchId, branchId)) {
-          balance -= Number(r.total);
-        }
-      }
+    if (!isInvoiceLinked && isBranchMatch(v.branchId, branchId)) {
+      balance -= Number(v.amount);
     }
-  });
+  }
+
+  const returns = db.returns || [];
+  for (let i = 0; i < returns.length; i++) {
+    const r = returns[i];
+    if (r.type === 'purchase' && r.partyId === supplierId && r.paymentMethod === 'آجل' && isBranchMatch(r.branchId, branchId)) {
+      balance -= Number(r.total);
+    }
+  }
 
   return roundMoney(balance);
 }
@@ -3516,11 +3753,20 @@ export function calculateFinancialSummary(db: AccountingDB, branchId?: string) {
   const grossProfit = roundMoney(rawVerifiedSalesRev - rawTotalCogs);
   const netProfit = roundMoney(grossProfit + totalOtherRevenues - totalExpenses);
 
-  const totalCustomerReceivables = db.customers.reduce((acc, c) => acc + Math.max(0, calculateCustomerBalance(db, c.id, branchId)), 0);
-  const totalSupplierPayables = db.suppliers.reduce((acc, s) => acc + Math.max(0, calculateSupplierBalance(db, s.id, branchId)), 0);
+  const custBalances = calculateAllCustomerBalancesMap(db, branchId);
+  let totalCustomerReceivables = 0;
+  for (const bal of custBalances.values()) {
+    if (bal > 0) totalCustomerReceivables += bal;
+  }
+
+  const suppBalances = calculateAllSupplierBalancesMap(db, branchId);
+  let totalSupplierPayables = 0;
+  for (const bal of suppBalances.values()) {
+    if (bal > 0) totalSupplierPayables += bal;
+  }
 
   const totalTreasury = calculateTreasuryBalance(db, undefined, branchId);
-  const totalStockValue = calculateInventoryValuation(db, branchId);
+  const totalStockValue = fifoLedger.totalValuation;
   
   const lowStockCount = db.products.filter(p => {
     const bp = branchId ? getProductForBranch(p, branchId) : p;

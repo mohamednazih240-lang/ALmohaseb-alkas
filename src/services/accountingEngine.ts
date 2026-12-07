@@ -49,7 +49,8 @@ import {
   rebalanceJournalPrecision,
   syncInvoiceVouchers,
   deduplicatePartiesAndRepairReferences,
-  reconcileInvoicePartyIntegrity
+  reconcileInvoicePartyIntegrity,
+  cloneDb
 } from './accountingStorage';
 
 /**
@@ -225,7 +226,7 @@ export function postInvoiceTransaction(
   }
 
   // Deep-clone invoice so caller's state object is NEVER mutated if validation fails
-  const workingInvoice = JSON.parse(JSON.stringify(invoice)) as Invoice;
+  const workingInvoice = cloneDb(invoice);
 
   if (!workingInvoice.items || workingInvoice.items.length === 0) {
     return { success: false, db, message: '⚠️ لا يمكن ترحيل فاتورة بدون أصناف.' };
@@ -306,7 +307,7 @@ export function postInvoiceTransaction(
   }
   workingInvoice.status = workingInvoice.paid <= 0 ? 'آجل' : workingInvoice.remaining <= 0 ? 'مدفوع' : 'جزئي';
 
-  const updated = JSON.parse(JSON.stringify(db)) as AccountingDB;
+  const updated = cloneDb(db);
   if (!updated.invoices) updated.invoices = [];
   if (!updated.vouchers) updated.vouchers = [];
   if (!updated.treasury) updated.treasury = [];
@@ -725,7 +726,7 @@ export function postManualVoucherTransaction(
     return { success: false, db, message: '⚠️ سندات القبض والصرف النقدي/البنكي تتطلب وسيلة دفع فعلية (نقدي/تحويل/محفظة).' };
   }
 
-  const updated = JSON.parse(JSON.stringify(db)) as AccountingDB;
+  const updated = cloneDb(db);
   if (!updated.vouchers) updated.vouchers = [];
   if (!updated.treasury) updated.treasury = [];
   if (!updated.journals) updated.journals = [];
@@ -739,7 +740,7 @@ export function postManualVoucherTransaction(
   const prevVoucher = existingVIdx > -1 ? { ...updated.vouchers[existingVIdx] } : null;
 
   const voucherToSave: Voucher = {
-    ...(JSON.parse(JSON.stringify(voucher)) as Voucher),
+    ...cloneDb(voucher),
     amount: cleanAmount,
     isAutoFromInvoice: Boolean(voucher.isAutoFromInvoice),
     isManualInstallment: voucher.isAutoFromInvoice ? false : true,
@@ -1054,7 +1055,7 @@ export function cancelOrDeleteInvoiceTransaction(
   operatorName: string = 'مدير النظام',
   reason: string = 'إلغاء وحذف الفاتورة'
 ): AccountingEngineResult {
-  const updated = JSON.parse(JSON.stringify(db)) as AccountingDB;
+  const updated = cloneDb(db);
   const targetInv = (updated.invoices || []).find(i => i.id === invoiceId);
   if (!targetInv) {
     return { success: false, db, message: 'الفاتورة غير موجودة للنظام.' };
@@ -1276,7 +1277,7 @@ export function cancelOrDeleteVoucherTransaction(
   operatorName: string = 'مدير النظام',
   reason: string = 'إلغاء وحذف السند'
 ): AccountingEngineResult {
-  const updated = JSON.parse(JSON.stringify(db)) as AccountingDB;
+  const updated = cloneDb(db);
   const targetVoucher = (updated.vouchers || []).find(v => v.id === voucherId);
   if (!targetVoucher) {
     return { success: false, db, message: 'السند غير موجود بالنظام.' };
@@ -1669,7 +1670,7 @@ export function reconcileAndDeduplicateAllFinancialRecords(db: AccountingDB): {
     };
   }
   const updated = purgeDeletedRecordsFromDb(
-    JSON.parse(JSON.stringify(db)) as AccountingDB,
+    cloneDb(db),
     getAllDeletedRecordIds(db)
   );
   if (!updated.invoices) updated.invoices = [];
