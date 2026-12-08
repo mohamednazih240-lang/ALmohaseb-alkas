@@ -297,6 +297,15 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
         partyCode: inv.partyCode,
         partyName: inv.partyName
       });
+      const rawItemsGross = inv.items.reduce((s, it) => s + ((Number(it.qty) || 0) * (Number(it.unitPrice) || 0)), 0);
+      const itemsDiscSum = inv.items.reduce((s, it) => s + (Number(it.discount) || 0), 0);
+      const itemsTaxSum = inv.items.reduce((s, it) => s + (Number(it.taxRate) || 0), 0);
+      const extraIncVal = Number(inv.extraIncomeVal) || 0;
+      const feesVal = Number(inv.deliveryFee) || 0;
+      const extraIncLabel = (inv.extraIncomeName || '').trim() || 'إيرادات إضافية';
+      const hasAdj = itemsDiscSum > 0 || (inv.discount || 0) > 0 || itemsTaxSum > 0 || (inv.tax || 0) > 0 || extraIncVal > 0 || feesVal > 0;
+      const baseGross = (itemsDiscSum > 0 || itemsTaxSum > 0) ? rawItemsGross : (inv.subtotal || inv.total);
+
       return {
       title: isRet ? 'فاتورة مرتجع مشتريات للمورد' : 'فاتورة مشتريات وتوريد',
       serialNo: inv.number,
@@ -316,19 +325,30 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
         { label: 'السعر', width: '16%', align: 'center' },
         { label: 'الإجمالي', width: '18%', align: 'center' }
       ],
-      tableRows: inv.items.map(it => ({
-        cols: [
-          it.productName,
-          it.spec || it.notes || it.unit || '—',
-          formatCleanNumber(it.qty),
-          formatCleanNumber(it.unitPrice),
-          formatCleanNumber(it.total)
-        ]
-      })),
+      tableRows: inv.items.map(it => {
+        const noteParts = [
+          it.spec || it.notes || it.unit || '',
+          Number(it.discount) > 0 ? `خصم: -${formatCleanNumber(it.discount)}` : '',
+          Number(it.taxRate) > 0 ? `ضريبة: +${formatCleanNumber(it.taxRate)}` : ''
+        ].filter(Boolean);
+        return {
+          cols: [
+            it.productName,
+            noteParts.join(' • ') || '—',
+            formatCleanNumber(it.qty),
+            formatCleanNumber(it.unitPrice),
+            formatCleanNumber(it.total)
+          ]
+        };
+      }),
       summaryLines: [
-        { label: isRet ? 'إجمالي المرتجع' : 'إجمالي المشتريات', value: `${formatCleanNumber(inv.subtotal || inv.total)} ${db.settings.currency}` },
-        inv.discount ? { label: 'الخصم', value: `${formatCleanNumber(inv.discount)} ${db.settings.currency}` } : null,
-        inv.tax ? { label: 'ضريبة القيمة المضافة', value: `${formatCleanNumber(inv.tax)} ${db.settings.currency}` } : null,
+        { label: isRet ? 'إجمالي المرتجع' : (hasAdj ? 'إجمالي المشتريات قبل الخصومات والإضافات' : 'إجمالي المشتريات'), value: `${formatCleanNumber(baseGross)} ${db.settings.currency}` },
+        itemsDiscSum > 0 ? { label: 'خصم الأصناف (-)', value: `- ${formatCleanNumber(itemsDiscSum)} ${db.settings.currency}` } : null,
+        inv.discount ? { label: itemsDiscSum > 0 ? 'خصم الفاتورة (-)' : 'الخصم (-)', value: `- ${formatCleanNumber(inv.discount)} ${db.settings.currency}` } : null,
+        itemsTaxSum > 0 ? { label: 'ضريبة الأصناف (+)', value: `+ ${formatCleanNumber(itemsTaxSum)} ${db.settings.currency}` } : null,
+        inv.tax ? { label: 'ضريبة القيمة المضافة (+)', value: `+ ${formatCleanNumber(inv.tax)} ${db.settings.currency}` } : null,
+        extraIncVal > 0 ? { label: `${extraIncLabel.includes('إيراد') ? extraIncLabel : `إيراد إضافي - ${extraIncLabel}`} (+)`, value: `+ ${formatCleanNumber(extraIncVal)} ${db.settings.currency}` } : null,
+        feesVal > 0 ? { label: 'رسوم النقل (+)', value: `+ ${formatCleanNumber(feesVal)} ${db.settings.currency}` } : null,
         { label: 'الصافي النهائي', value: `${formatCleanNumber(inv.total)} ${db.settings.currency}`, isTotal: true },
         { label: isRet ? 'المسترد نقداً من المورد' : 'المدفوع نقداً للمورد', value: `${formatCleanNumber(inv.paid)} ${db.settings.currency}` },
         { label: isRet ? 'المتبقي خصماً من رصيد المورد' : 'المتبقي آجل للمورد', value: `${formatCleanNumber(inv.remaining)} ${db.settings.currency}`, highlight: inv.remaining > 0 }
@@ -819,6 +839,33 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                     </span>
                   </div>
                 </div>
+                {(() => {
+                  const cardItemsDisc = inv.items.reduce((s, it) => s + (Number(it.discount) || 0), 0);
+                  const cardItemsTax = inv.items.reduce((s, it) => s + (Number(it.taxRate) || 0), 0);
+                  const cardTotalDisc = cardItemsDisc + (Number(inv.discount) || 0);
+                  const cardTotalTax = cardItemsTax + (Number(inv.tax) || 0);
+                  const cardExtra = (Number(inv.extraIncomeVal) || 0) + (Number(inv.deliveryFee) || 0);
+                  if (cardTotalDisc <= 0 && cardTotalTax <= 0 && cardExtra <= 0) return null;
+                  return (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                      {cardTotalDisc > 0 && (
+                        <span className="bg-rose-50 text-rose-700 border border-rose-200 px-2 py-0.5 rounded-md font-mono">
+                          خصم: -{formatCleanNumber(cardTotalDisc)} {db.settings.currency}
+                        </span>
+                      )}
+                      {cardTotalTax > 0 && (
+                        <span className="bg-blue-50 text-blue-700 border border-blue-200 px-2 py-0.5 rounded-md font-mono">
+                          ضريبة: +{formatCleanNumber(cardTotalTax)} {db.settings.currency}
+                        </span>
+                      )}
+                      {cardExtra > 0 && (
+                        <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-md font-mono">
+                          {inv.extraIncomeName?.trim() || 'إيراد إضافي'}: +{formatCleanNumber(cardExtra)} {db.settings.currency}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Card Footer: Meta Badges Row + Clean Action Bar */}

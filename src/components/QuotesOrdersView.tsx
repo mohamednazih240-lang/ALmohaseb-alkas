@@ -536,6 +536,34 @@ export const QuotesOrdersView: React.FC<QuotesOrdersViewProps> = ({
                         </span>
                       </div>
 
+                      {(() => {
+                        const qItemsDisc = (q.items || []).reduce((s, it) => s + (Number(it.discount) || 0), 0);
+                        const qItemsTax = (q.items || []).reduce((s, it) => s + (Number(it.taxRate) || 0), 0);
+                        const qDisc = qItemsDisc + (Number(q.discount) || 0);
+                        const qTax = qItemsTax + (Number(q.tax) || 0);
+                        const qExtra = Number(q.extraIncomeVal) || 0;
+                        if (qDisc <= 0 && qTax <= 0 && qExtra <= 0) return null;
+                        return (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                            {qDisc > 0 && (
+                              <span className="bg-rose-50 text-rose-700 border border-rose-200 px-2 py-0.5 rounded-md font-mono">
+                                خصم: -{qDisc.toLocaleString('en-US')} {db.settings.currency}
+                              </span>
+                            )}
+                            {qTax > 0 && (
+                              <span className="bg-blue-50 text-blue-700 border border-blue-200 px-2 py-0.5 rounded-md font-mono">
+                                ضريبة: +{qTax.toLocaleString('en-US')} {db.settings.currency}
+                              </span>
+                            )}
+                            {qExtra > 0 && (
+                              <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-md font-mono">
+                                {q.extraIncomeName?.trim() || 'إيراد إضافي'}: +{qExtra.toLocaleString('en-US')} {db.settings.currency}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
+
                       {q.status === 'تم التحويل' && (q.convertedInvoiceNumber || convertedInv) && (
                         <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between text-[11px]">
                           <span className="font-bold text-emerald-800">

@@ -220,9 +220,12 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
     }
   };
 
-  // Check if there are delivery/transport fees or extra charges
+  // Check if there are delivery/transport fees or extra revenues/charges
   const hasFees = !!invoice.deliveryFee && invoice.deliveryFee > 0;
-  const feesAmount = invoice.deliveryFee || 0;
+  const feesAmount = Number(invoice.deliveryFee) || 0;
+  const extraIncomeAmount = Number(invoice.extraIncomeVal) || 0;
+  const hasExtraIncome = extraIncomeAmount > 0;
+  const extraIncomeLabel = (invoice.extraIncomeName || '').trim() || 'إيرادات إضافية';
 
   // Audit log data derivation
   const auditLogs: InvoiceAuditEntry[] = (invoice.auditLog && invoice.auditLog.length > 0)
@@ -544,15 +547,31 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
                       </tr>
                     </thead>
                     <tbody>
-                      {invoice.items.map((it, idx) => (
-                        <tr key={idx}>
-                          <td className="col-item-name">{it.productName}</td>
-                          <td className="col-item-note">{it.spec || it.notes || it.unit || '—'}</td>
-                          <td className="col-item-qty">{formatMoneyClean(it.qty)}</td>
-                          <td className="col-item-price">{formatMoneyClean(it.unitPrice)}</td>
-                          <td className="col-item-total">{formatMoneyClean(it.total)}</td>
-                        </tr>
-                      ))}
+                      {invoice.items.map((it, idx) => {
+                        const rowDisc = Number(it.discount) || 0;
+                        const rowTax = Number(it.taxRate) || 0;
+                        return (
+                          <tr key={idx}>
+                            <td className="col-item-name">
+                              <div>{it.productName}</div>
+                              {(rowDisc > 0 || rowTax > 0) && (
+                                <div style={{ fontSize: '8.5px', fontWeight: 700, marginTop: '2px', display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                                  {rowDisc > 0 && (
+                                    <span style={{ color: '#b91c1c' }}>خصم: -{formatMoneyClean(rowDisc)}</span>
+                                  )}
+                                  {rowTax > 0 && (
+                                    <span style={{ color: '#1d4ed8' }}>ضريبة: +{formatMoneyClean(rowTax)}</span>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                            <td className="col-item-note">{it.spec || it.notes || it.unit || '—'}</td>
+                            <td className="col-item-qty">{formatMoneyClean(it.qty)}</td>
+                            <td className="col-item-price">{formatMoneyClean(it.unitPrice)}</td>
+                            <td className="col-item-total">{formatMoneyClean(it.total)}</td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -560,11 +579,14 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
                 {/* 5. قسم الإجماليات وتفاصيل الدفع */}
                 <div className="totals-section">
                   {(() => {
+                    const rawItemsGross = Number(invoice.items.reduce((s, it) => s + ((Number(it.qty) || 0) * (Number(it.unitPrice) || 0)), 0).toFixed(2));
+                    const itemsDiscountSum = Number(invoice.items.reduce((s, it) => s + (Number(it.discount) || 0), 0).toFixed(2));
+                    const itemsTaxSum = Number(invoice.items.reduce((s, it) => s + (Number(it.taxRate) || 0), 0).toFixed(2));
                     const itemsSum = Number(invoice.items.reduce((s, it) => s + (Number(it.total) || ((Number(it.qty) || 0) * (Number(it.unitPrice) || 0))), 0).toFixed(2));
                     const discVal = Number(invoice.discount) || 0;
                     const taxVal = Number(invoice.tax) || 0;
-                    const extraVal = hasFees ? feesAmount : 0;
-                    const grossSubtotal = (invoice.subtotal && invoice.subtotal > 0) ? invoice.subtotal : itemsSum;
+                    const extraVal = Number((feesAmount + extraIncomeAmount).toFixed(2));
+                    const grossSubtotal = (invoice.subtotal && invoice.subtotal > 0) ? Number(invoice.subtotal) : itemsSum;
                     const computedNetTotal = Math.max(0, Number((grossSubtotal - discVal + taxVal + extraVal).toFixed(2)));
                     const effectiveTotal = (discVal > 0 && Math.abs((Number(invoice.total) || 0) - grossSubtotal) < 0.05 && Math.abs((Number(invoice.total) || 0) - computedNetTotal) > 0.05)
                       ? computedNetTotal
@@ -573,6 +595,11 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
                       ? effectiveTotal
                       : (Number(invoice.paid) || 0);
                     const effectiveRemaining = Math.max(0, Number((effectiveTotal - effectivePaid).toFixed(2)));
+                    const hasAnyDiscount = itemsDiscountSum > 0 || discVal > 0;
+                    const hasAnyTax = itemsTaxSum > 0 || taxVal > 0;
+                    const hasAnyAdjustment = hasAnyDiscount || hasAnyTax || hasFees || hasExtraIncome;
+                    const subtotalBeforeAdjustments = (itemsDiscountSum > 0 || itemsTaxSum > 0) ? rawItemsGross : grossSubtotal;
+                    const curr = settings.currency || 'ج.م';
 
                     return (
                       <>
@@ -581,37 +608,58 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
                           <strong className="font-mono text-slate-800">{formatMoneyClean(invoice.items.reduce((s, it) => s + (Number(it.qty) || 0), 0))}</strong>
                         </div>
 
-                        {(discVal > 0 || taxVal > 0 || hasFees) ? (
+                        {hasAnyAdjustment ? (
                           <div className="total-row" style={{ fontWeight: 600, fontSize: '11px', color: '#334155' }}>
-                            <span>المجموع قبل الخصم:</span>
-                            <span>{formatMoneyClean(grossSubtotal)} {settings.currency || 'ج.م'}</span>
+                            <span>{hasAnyDiscount ? 'المجموع قبل الخصومات والإضافات:' : 'المجموع الفرعي للأصناف:'}</span>
+                            <span>{formatMoneyClean(subtotalBeforeAdjustments)} {curr}</span>
+                          </div>
+                        ) : null}
+
+                        {itemsDiscountSum > 0 ? (
+                          <div className="total-row tax-discount-row" style={{ fontWeight: 700, fontSize: '11px', color: '#b91c1c' }}>
+                            <span>خصم الأصناف (-):</span>
+                            <span>- {formatMoneyClean(itemsDiscountSum)} {curr}</span>
+                          </div>
+                        ) : null}
+
+                        {discVal > 0 ? (
+                          <div className="total-row tax-discount-row" style={{ fontWeight: 700, fontSize: '11px', color: '#b91c1c' }}>
+                            <span>{itemsDiscountSum > 0 ? 'خصم الفاتورة (-):' : 'الخصم (-):'}</span>
+                            <span>- {formatMoneyClean(discVal)} {curr}</span>
+                          </div>
+                        ) : null}
+
+                        {itemsTaxSum > 0 ? (
+                          <div className="total-row tax-discount-row" style={{ fontWeight: 600, fontSize: '11px', color: '#1d4ed8' }}>
+                            <span>ضريبة الأصناف (+):</span>
+                            <span>+ {formatMoneyClean(itemsTaxSum)} {curr}</span>
+                          </div>
+                        ) : null}
+
+                        {taxVal > 0 ? (
+                          <div className="total-row tax-discount-row" style={{ fontWeight: 600, fontSize: '11px', color: '#1d4ed8' }}>
+                            <span>{itemsTaxSum > 0 ? 'ضريبة الفاتورة (+):' : 'الضريبة (+):'}</span>
+                            <span>+ {formatMoneyClean(taxVal)} {curr}</span>
+                          </div>
+                        ) : null}
+
+                        {hasExtraIncome ? (
+                          <div className="total-row tax-discount-row" style={{ fontWeight: 700, fontSize: '11px', color: '#047857' }}>
+                            <span>{extraIncomeLabel.includes('إيراد') ? `${extraIncomeLabel} (+):` : `إيراد إضافي - ${extraIncomeLabel} (+):`}</span>
+                            <span>+ {formatMoneyClean(extraIncomeAmount)} {curr}</span>
                           </div>
                         ) : null}
 
                         {hasFees ? (
                           <div className="total-row" style={{ fontWeight: 600, fontSize: '11px', color: '#334155' }}>
                             <span>رسوم النقل (+):</span>
-                            <span>{formatMoneyClean(feesAmount)} {settings.currency || 'ج.م'}</span>
-                          </div>
-                        ) : null}
-
-                        {taxVal > 0 ? (
-                          <div className="total-row tax-discount-row" style={{ fontWeight: 600, fontSize: '11px', color: '#334155' }}>
-                            <span>الضريبة (+):</span>
-                            <span>{formatMoneyClean(taxVal)} {settings.currency || 'ج.م'}</span>
-                          </div>
-                        ) : null}
-
-                        {discVal > 0 ? (
-                          <div className="total-row tax-discount-row" style={{ fontWeight: 700, fontSize: '11px', color: '#b91c1c' }}>
-                            <span>الخصم (-):</span>
-                            <span>- {formatMoneyClean(discVal)} {settings.currency || 'ج.م'}</span>
+                            <span>+ {formatMoneyClean(feesAmount)} {curr}</span>
                           </div>
                         ) : null}
 
                         <div className="total-row" style={{ borderTop: '1px solid #94a3b8', paddingTop: '4px', marginTop: '3px', color: '#0f172a' }}>
-                          <span>{isQuote ? 'إجمالي عرض السعر:' : discVal > 0 ? 'صافي إجمالي الفاتورة:' : 'إجمالي الفاتورة:'}</span>
-                          <span>{formatMoneyClean(effectiveTotal)} {settings.currency || 'ج.م'}</span>
+                          <span>{isQuote ? 'إجمالي عرض السعر:' : hasAnyAdjustment ? 'صافي إجمالي الفاتورة:' : 'إجمالي الفاتورة:'}</span>
+                          <span>{formatMoneyClean(effectiveTotal)} {curr}</span>
                         </div>
 
                         <div className="total-row" style={{ borderTop: '1px dashed #cbd5e1', paddingTop: '4px', marginTop: '3px', color: '#334155', fontWeight: 700 }}>
@@ -636,13 +684,13 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
                               })()}
                             </span>
                           </span>
-                          <span>المدفوع: <strong style={{ color: '#0f172a' }}>{formatMoneyClean(effectivePaid)} {settings.currency || 'ج.م'}</strong></span>
+                          <span>المدفوع: <strong style={{ color: '#0f172a' }}>{formatMoneyClean(effectivePaid)} {curr}</strong></span>
                         </div>
 
                         {effectiveRemaining > 0 ? (
                           <div className="total-row" style={{ color: '#b91c1c' }}>
                             <span>المتبقي:</span>
-                            <strong>{formatMoneyClean(effectiveRemaining)} {settings.currency || 'ج.م'}</strong>
+                            <strong>{formatMoneyClean(effectiveRemaining)} {curr}</strong>
                           </div>
                         ) : null}
                       </>

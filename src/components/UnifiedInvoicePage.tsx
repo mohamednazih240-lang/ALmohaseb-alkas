@@ -713,7 +713,10 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
     if (data.jobSite) setJobSite(data.jobSite);
     if (data.priceType) setPriceType(data.priceType);
     if (data.globalInvDisc) setGlobalInvDisc(data.globalInvDisc);
+    if (data.invDiscType) setInvDiscType(data.invDiscType);
     if (data.globalInvTax) setGlobalInvTax(data.globalInvTax);
+    if (data.invTaxType) setInvTaxType(data.invTaxType);
+    if (data.extraIncomeName) setExtraIncomeName(data.extraIncomeName);
     if (data.extraIncomeVal) setExtraIncomeVal(data.extraIncomeVal);
     if (data.settlementType) setSettlementType(data.settlementType);
     if (data.selectedPaymentMethod) setSelectedPaymentMethod(data.selectedPaymentMethod);
@@ -754,7 +757,10 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
         selectedPaymentMethod,
         partialPaidInput,
         globalInvDisc,
+        invDiscType,
         globalInvTax,
+        invTaxType,
+        extraIncomeName,
         extraIncomeVal,
         paymentRows,
         invoiceItems,
@@ -813,9 +819,9 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
       setInvoiceItems([...(editingQuote.items || [])]);
 
       setGlobalInvDisc(editingQuote.discount && editingQuote.discount > 0 ? String(editingQuote.discount) : '');
-      setInvDiscType(editingQuote.discountType || 'val');
+      setInvDiscType(editingQuote.discount && editingQuote.discount > 0 ? 'val' : (editingQuote.discountType || 'val'));
       setGlobalInvTax(editingQuote.tax && editingQuote.tax > 0 ? String(editingQuote.tax) : '');
-      setInvTaxType(editingQuote.taxType || 'percent');
+      setInvTaxType(editingQuote.tax && editingQuote.tax > 0 ? 'val' : (editingQuote.taxType || 'percent'));
       setExtraIncomeName(editingQuote.extraIncomeName || 'خدمات شحن ونقل');
       setExtraIncomeVal(editingQuote.extraIncomeVal ? String(editingQuote.extraIncomeVal) : '');
 
@@ -846,8 +852,8 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
       setGlobalInvDisc(editingInvoice.discount > 0 ? String(editingInvoice.discount) : '');
       setInvDiscType('val');
       setGlobalInvTax(editingInvoice.tax > 0 ? String(editingInvoice.tax) : '');
-      setInvTaxType(editingInvoice.taxType || 'percent');
-      setExtraIncomeName(editingInvoice.extraIncomeName || '');
+      setInvTaxType(editingInvoice.tax > 0 ? 'val' : (editingInvoice.taxType || 'percent'));
+      setExtraIncomeName(editingInvoice.extraIncomeName || 'خدمات شحن ونقل');
       setExtraIncomeVal(editingInvoice.extraIncomeVal ? String(editingInvoice.extraIncomeVal) : '');
 
       if (editingInvoice.remaining > 0 && editingInvoice.paid === 0) {
@@ -1393,6 +1399,9 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
 
   // Calculations (Exact decimal rounding to eliminate IEEE-754 drift)
   const totalQtySum = roundQty(invoiceItems.reduce((s, it) => s + (Number(it.qty) || 0), 0));
+  const itemsGrossTotal = roundMoney(invoiceItems.reduce((s, it) => s + roundMoney((Number(it.qty) || 0) * (Number(it.unitPrice) || 0)), 0));
+  const itemsDiscountSum = roundMoney(invoiceItems.reduce((s, it) => s + roundMoney(Number(it.discount) || 0), 0));
+  const itemsTaxSum = roundMoney(invoiceItems.reduce((s, it) => s + roundMoney(Number(it.taxRate) || 0), 0));
   const itemsSubTotal = roundMoney(invoiceItems.reduce((s, it) => s + (Number(it.total) || 0), 0));
 
   const discNum = Math.max(0, parseFloat(globalInvDisc) || 0);
@@ -1408,6 +1417,8 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
   );
 
   const extraIncome = roundMoney(Math.max(0, parseFloat(extraIncomeVal) || 0));
+  const totalAllDiscounts = roundMoney(itemsDiscountSum + globalDiscCalculated);
+  const totalAllTaxes = roundMoney(itemsTaxSum + globalTaxCalculated);
   const netTotal = roundMoney(Math.max(0, itemsSubTotal - globalDiscCalculated + globalTaxCalculated + extraIncome));
 
   const activeCustomPaymentRows = paymentRows
@@ -2206,7 +2217,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
           discountType: invDiscType,
           tax: globalTaxCalculated,
           taxType: invTaxType,
-          extraIncomeName: extraIncome > 0 ? extraIncomeName : undefined,
+          extraIncomeName: extraIncome > 0 ? (extraIncomeName.trim() || 'إيرادات إضافية') : undefined,
           extraIncomeVal: extraIncome > 0 ? extraIncome : undefined,
           items: cleanQuoteItems,
           total: netTotal,
@@ -2506,7 +2517,7 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
       discountType: invDiscType,
       tax: globalTaxCalculated,
       taxType: invTaxType,
-      extraIncomeName: extraIncome > 0 ? extraIncomeName : undefined,
+      extraIncomeName: extraIncome > 0 ? (extraIncomeName.trim() || 'إيرادات إضافية') : undefined,
       extraIncomeVal: extraIncome > 0 ? extraIncome : undefined,
       total: netTotal,
       paid: finalPaid,
@@ -3882,51 +3893,69 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  invoiceItems.map((item, idx) => (
-                    <tr
-                      key={idx}
-                      onClick={() => openRapidItemModalForEdit(idx)}
-                      className="hover:bg-blue-50/80 cursor-pointer transition-colors group"
-                      title="اضغط لتعديل بيانات الصنف أو الإجمالي (Enter)"
-                    >
-                      <td className="py-1 px-0.5 border-l border-slate-200 font-mono">{idx + 1}</td>
-                      <td className="py-1 px-1 border-l border-slate-200 text-right font-bold text-slate-900 group-hover:text-blue-700 min-w-0">
-                        <div className="truncate">{item.productName}</div>
-                      </td>
-                      <td className="py-1 px-1 border-l border-slate-200 text-right text-slate-600 truncate min-w-0">
-                        {item.spec || item.notes || '—'}
-                      </td>
-                      <td className="py-1 px-0.5 border-l border-slate-200 font-mono font-bold text-slate-950">
-                        {item.qty}
-                      </td>
-                      <td className="py-1 px-0.5 border-l border-slate-200 font-mono text-slate-800">
-                        {item.unitPrice.toFixed(2)}
-                      </td>
-                      <td className="py-1 px-0.5 border-l border-slate-200 font-mono font-bold text-blue-700">
-                        {item.total.toFixed(2)}
-                      </td>
-                      <td className="py-1 px-0.5 text-center" onClick={e => e.stopPropagation()}>
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => openRapidItemModalForEdit(idx)}
-                            className="p-0.5 text-blue-600 hover:text-blue-800 cursor-pointer"
-                            title="تعديل (Enter)"
-                          >
-                            <PenSquare className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => removeInvoiceItem(idx)}
-                            className="p-0.5 text-rose-600 hover:text-rose-800 cursor-pointer"
-                            title="حذف الصنف"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                  invoiceItems.map((item, idx) => {
+                    const rowDisc = Number(item.discount) || 0;
+                    const rowTax = Number(item.taxRate) || 0;
+                    return (
+                      <tr
+                        key={idx}
+                        onClick={() => openRapidItemModalForEdit(idx)}
+                        className="hover:bg-blue-50/80 cursor-pointer transition-colors group"
+                        title="اضغط لتعديل بيانات الصنف أو الخصم والضريبة (Enter)"
+                      >
+                        <td className="py-1 px-0.5 border-l border-slate-200 font-mono">{idx + 1}</td>
+                        <td className="py-1 px-1 border-l border-slate-200 text-right font-bold text-slate-900 group-hover:text-blue-700 min-w-0">
+                          <div className="truncate">{item.productName}</div>
+                          {(rowDisc > 0 || rowTax > 0) && (
+                            <div className="flex flex-wrap items-center gap-1 mt-0.5 text-[7px] font-mono font-bold">
+                              {rowDisc > 0 && (
+                                <span className="bg-rose-50 text-rose-700 border border-rose-200 px-1 rounded">
+                                  خصم: -{rowDisc.toFixed(2)}
+                                </span>
+                              )}
+                              {rowTax > 0 && (
+                                <span className="bg-blue-50 text-blue-700 border border-blue-200 px-1 rounded">
+                                  ضريبة: +{rowTax.toFixed(2)}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-1 px-1 border-l border-slate-200 text-right text-slate-600 truncate min-w-0">
+                          {item.spec || item.notes || '—'}
+                        </td>
+                        <td className="py-1 px-0.5 border-l border-slate-200 font-mono font-bold text-slate-950">
+                          {item.qty}
+                        </td>
+                        <td className="py-1 px-0.5 border-l border-slate-200 font-mono text-slate-800">
+                          {item.unitPrice.toFixed(2)}
+                        </td>
+                        <td className="py-1 px-0.5 border-l border-slate-200 font-mono font-bold text-blue-700">
+                          {item.total.toFixed(2)}
+                        </td>
+                        <td className="py-1 px-0.5 text-center" onClick={e => e.stopPropagation()}>
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openRapidItemModalForEdit(idx)}
+                              className="p-0.5 text-blue-600 hover:text-blue-800 cursor-pointer"
+                              title="تعديل (Enter)"
+                            >
+                              <PenSquare className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeInvoiceItem(idx)}
+                              className="p-0.5 text-rose-600 hover:text-rose-800 cursor-pointer"
+                              title="حذف الصنف"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -3940,21 +3969,60 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
             <div className="bg-white/10 py-0.5 px-1 rounded">
               الكميات: <span className="font-bold text-emerald-400 font-mono">{totalQtySum.toFixed(2)}</span>
             </div>
-            <div className="bg-white/10 py-0.5 px-1 rounded">
-              الخصم: <span className="font-bold text-emerald-400 font-mono">{globalDiscCalculated.toFixed(2)}</span>
-            </div>
-            <div className="bg-white/10 py-0.5 px-1 rounded">
-              الضريبة: <span className="font-bold text-emerald-400 font-mono">{globalTaxCalculated.toFixed(2)}</span>
-            </div>
-            <div className="bg-white/10 py-0.5 px-1 rounded">
-              إضافي: <span className="font-bold text-emerald-400 font-mono">{extraIncome.toFixed(2)}</span>
-            </div>
+            <button
+              type="button"
+              onClick={() => setShowOptionsModal(true)}
+              className={`py-0.5 px-1 rounded cursor-pointer transition-colors ${
+                totalAllDiscounts > 0 ? 'bg-rose-950/90 border border-rose-400/60 text-rose-200' : 'bg-white/10 hover:bg-white/15'
+              }`}
+              title="تعديل خصم الفاتورة"
+            >
+              الخصم: <span className={`font-bold font-mono ${totalAllDiscounts > 0 ? 'text-rose-300' : 'text-emerald-400'}`}>{totalAllDiscounts > 0 ? `-${totalAllDiscounts.toFixed(2)}` : '0.00'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowOptionsModal(true)}
+              className={`py-0.5 px-1 rounded cursor-pointer transition-colors ${
+                totalAllTaxes > 0 ? 'bg-blue-950/90 border border-blue-400/60 text-blue-200' : 'bg-white/10 hover:bg-white/15'
+              }`}
+              title="تعديل الضريبة"
+            >
+              الضريبة: <span className={`font-bold font-mono ${totalAllTaxes > 0 ? 'text-sky-300' : 'text-emerald-400'}`}>{totalAllTaxes > 0 ? `+${totalAllTaxes.toFixed(2)}` : '0.00'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowOptionsModal(true)}
+              className={`py-0.5 px-1 rounded cursor-pointer transition-colors truncate ${
+                extraIncome > 0 ? 'bg-emerald-950/90 border border-emerald-400/60 text-emerald-200' : 'bg-white/10 hover:bg-white/15'
+              }`}
+              title="تعديل الإيرادات الإضافية"
+            >
+              {extraIncome > 0 && extraIncomeName.trim() ? extraIncomeName.trim() : 'إيراد إضافي'}:{' '}
+              <span className="font-bold text-emerald-400 font-mono">{extraIncome > 0 ? `+${extraIncome.toFixed(2)}` : '0.00'}</span>
+            </button>
             <div className="bg-white/10 py-0.5 px-1 rounded">
               المدفوع: <span className="font-bold text-blue-400 font-mono">{paidTotal.toFixed(2)}</span>
             </div>
             <div className="bg-white/10 py-0.5 px-1 rounded">
               المتبقي: <span className="font-bold text-rose-400 font-mono">{remainTotal.toFixed(2)}</span>
             </div>
+            {(totalAllDiscounts > 0 || totalAllTaxes > 0 || extraIncome > 0) && (
+              <div className="col-span-3 sm:col-span-6 bg-white/10 py-0.5 px-2 rounded flex flex-wrap items-center justify-center gap-x-3 gap-y-0.5 text-[7.5px] sm:text-[8.5px] text-slate-200 font-semibold">
+                <span>قبل الخصم والإضافات: <strong className="font-mono text-white">{(itemsDiscountSum > 0 || itemsTaxSum > 0 ? itemsGrossTotal : itemsSubTotal).toFixed(2)}</strong></span>
+                {itemsDiscountSum > 0 && (
+                  <span className="text-rose-300">خصم الأصناف: <strong className="font-mono">-{itemsDiscountSum.toFixed(2)}</strong></span>
+                )}
+                {globalDiscCalculated > 0 && (
+                  <span className="text-rose-300">خصم الفاتورة: <strong className="font-mono">-{globalDiscCalculated.toFixed(2)}</strong></span>
+                )}
+                {totalAllTaxes > 0 && (
+                  <span className="text-sky-300">الضرائب: <strong className="font-mono">+{totalAllTaxes.toFixed(2)}</strong></span>
+                )}
+                {extraIncome > 0 && (
+                  <span className="text-emerald-300">{extraIncomeName.trim() || 'إيراد إضافي'}: <strong className="font-mono">+{extraIncome.toFixed(2)}</strong></span>
+                )}
+              </div>
+            )}
             {/* Big Net Total Banner */}
             <div
               className="col-span-3 sm:col-span-6 py-1 px-2.5 rounded text-white font-black text-[10px] flex items-center justify-between"
@@ -4055,8 +4123,10 @@ export const UnifiedInvoicePage: React.FC<UnifiedInvoicePageProps> = ({
                   payments: previewPayments,
                   subtotal: itemsSubTotal,
                   discount: globalDiscCalculated,
+                  discountType: invDiscType,
                   tax: globalTaxCalculated,
-                  extraIncomeName: extraIncome > 0 ? extraIncomeName : undefined,
+                  taxType: invTaxType,
+                  extraIncomeName: extraIncome > 0 ? (extraIncomeName.trim() || 'إيرادات إضافية') : undefined,
                   extraIncomeVal: extraIncome > 0 ? extraIncome : undefined,
                   total: netTotal,
                   paid: paidTotal,
