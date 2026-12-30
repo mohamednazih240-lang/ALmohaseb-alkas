@@ -156,16 +156,28 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
         });
 
         const revenue = Number(inv.total) || 0;
+        const extraIncomeVal = Number(inv.extraIncomeVal) || 0;
+        const deliveryFee = Number(inv.deliveryFee) || 0;
+        const extraFees = Number((extraIncomeVal + deliveryFee).toFixed(2));
+        const extraFeesLabel =
+          inv.extraIncomeName?.trim() ||
+          (deliveryFee > 0 && extraIncomeVal <= 0 ? 'رسوم نقل وتوصيل' : 'رسوم وإيرادات إضافية');
         const invNetAdjustment = revenue - invLinesSum;
         const cost = Number(invoiceCost.toFixed(2));
-        // If NO items have verified purchase batches, profit is explicitly undefined ('غير محدد')
+        // If NO items have verified purchase batches, merchandise profit is undefined,
+        // BUT extra fees/revenues (delivery, rentals, services, etc.) are 100% pure net profit!
+        const hasPureExtraProfit = !hasAnyVerifiedCost && extraFees > 0;
         const rawEffectiveVerifiedRev = hasUndefinedCost
-          ? verifiedRevenue + (hasAnyVerifiedCost ? invNetAdjustment : 0)
+          ? verifiedRevenue + (hasAnyVerifiedCost ? invNetAdjustment : extraFees)
           : revenue;
         const effectiveVerifiedRev = Number(rawEffectiveVerifiedRev.toFixed(2));
-        const rawProfit = hasAnyVerifiedCost ? (rawEffectiveVerifiedRev - invoiceCost) : 0;
-        const profit = hasAnyVerifiedCost ? Number(rawProfit.toFixed(2)) : 0;
-        const margin = hasAnyVerifiedCost && effectiveVerifiedRev > 0 ? (profit / effectiveVerifiedRev) * 100 : 0;
+        const rawProfit = hasAnyVerifiedCost
+          ? (rawEffectiveVerifiedRev - invoiceCost)
+          : (hasPureExtraProfit ? extraFees : 0);
+        const profit = (hasAnyVerifiedCost || hasPureExtraProfit) ? Number(rawProfit.toFixed(2)) : 0;
+        const margin = hasAnyVerifiedCost && effectiveVerifiedRev > 0
+          ? (profit / effectiveVerifiedRev) * 100
+          : (hasPureExtraProfit ? 100 : 0);
 
         return {
           invoice: inv,
@@ -178,6 +190,9 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
           itemsCount: inv.items.length,
           revenue,
           invNetAdjustment,
+          extraFees,
+          extraFeesLabel,
+          hasPureExtraProfit,
           cost,
           rawProfit,
           profit,
@@ -192,15 +207,18 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
         return (
           row.number.toLowerCase().includes(q) ||
           row.customer.toLowerCase().includes(q) ||
-          row.paymentMethod.toLowerCase().includes(q)
+          row.paymentMethod.toLowerCase().includes(q) ||
+          (row.extraFees > 0 && row.extraFeesLabel.toLowerCase().includes(q))
         );
       });
   }, [db, fifoLedger, dateFilter, fromDate, toDate, searchQuery, selectedBranchId]);
 
-  // Grand Total of Gross Invoice Profits (sums unrounded verified profits for zero rounding drift)
+  // Grand Total of Gross Invoice Profits (sums unrounded verified profits + pure-profit extra fees)
   const grandTotalInvoiceProfits = useMemo(() => {
     return Number(
-      invoiceProfitsData.reduce((sum, row) => sum + (row.hasAnyVerifiedCost ? row.rawProfit : 0), 0).toFixed(2)
+      invoiceProfitsData
+        .reduce((sum, row) => sum + (row.hasAnyVerifiedCost || row.hasPureExtraProfit ? row.rawProfit : 0), 0)
+        .toFixed(2)
     );
   }, [invoiceProfitsData]);
 
@@ -373,9 +391,17 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
         const alloc = fifoLedger.getSaleAllocation(inv.id, it.productId, it.productName, idx);
         if (alloc && alloc.hasVerifiedCost) hasAnyVerified = true;
       });
-      if (!hasAnyVerified) continue;
+      const invExtraFees = (Number(inv.extraIncomeVal) || 0) + (Number(inv.deliveryFee) || 0);
+      if (invExtraFees > 0) {
+        extraIncome += invExtraFees;
+      }
+      if (!hasAnyVerified) {
+        if (invExtraFees > 0) {
+          netAdjustment += invExtraFees;
+        }
+        continue;
+      }
       discounts += Number(inv.discount) || 0;
-      extraIncome += Number(inv.extraIncomeVal) || 0;
       taxes += Number(inv.tax) || 0;
       netAdjustment += (Number(inv.total) || 0) - linesSum;
     }
@@ -558,6 +584,51 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
 
   // Convert an invoice profit row to a print block
   const buildInvoiceProfitPrintBlock = (row: (typeof invoiceProfitsData)[0]): MovementPrintBlock => {
+    const hasDisplayableProfit = row.hasAnyVerifiedCost || row.hasPureExtraProfit;
+    const invDiscount = Number(row.invoice.discount) || 0;
+    const invTax = Number(row.invoice.tax) || 0;
+
+    const summaryLines: MovementPrintBlock['summaryLines'] = [
+      { label: 'إجمالي قيمة الفاتورة', value: `${formatCleanNumber(row.revenue)} ${db.settings.currency}` },
+      {
+        label: 'إجمالي تكلفة البضاعة (FIFO)',
+        value: row.hasAnyVerifiedCost ? `${formatCleanNumber(row.cost)} ${db.settings.currency}` : 'غير محدد'
+      }
+    ];
+    if (invDiscount > 0) {
+      summaryLines.push({
+        label: 'خصم الفاتورة (-)',
+        value: `- ${formatCleanNumber(invDiscount)} ${db.settings.currency}`
+      });
+    }
+    if (invTax > 0) {
+      summaryLines.push({
+        label: 'ضريبة القيمة المضافة (+)',
+        value: `+ ${formatCleanNumber(invTax)} ${db.settings.currency}`
+      });
+    }
+    if (row.extraFees > 0) {
+      summaryLines.push({
+        label: `${row.extraFeesLabel} (ربح صافي +)`,
+        value: `+ ${formatCleanNumber(row.extraFees)} ${db.settings.currency}`,
+        highlight: true
+      });
+    }
+    summaryLines.push({
+      label: row.hasPureExtraProfit ? 'صافي ربح الرسوم الإضافية' : 'صافي ربح الفاتورة',
+      value: hasDisplayableProfit ? `${formatCleanNumber(row.profit)} ${db.settings.currency}` : 'غير محدد',
+      isTotal: true
+    });
+    summaryLines.push({
+      label: 'نسبة الربح %',
+      value: row.hasAnyVerifiedCost
+        ? `${row.margin.toFixed(1)}%`
+        : row.hasPureExtraProfit
+        ? '100% (رسوم)'
+        : '—',
+      highlight: true
+    });
+
     return {
       title: 'تحليل أرباح فاتورة مبيعات',
       serialNo: row.number,
@@ -566,8 +637,14 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
       partyName: row.customer,
       partyCode: row.invoice.partyId || '—',
       partySubId: `وسيلة الدفع: ${row.paymentMethod}`,
-      statement: `تقرير تفصيلي لربحية الفاتورة (${row.number}) وفق تكلفة الدفعات الفعلية (FIFO)`,
-      badge: !row.hasAnyVerifiedCost ? 'تكلفة غير محددة' : row.profit >= 0 ? 'ربح محقق' : 'خسارة',
+      statement: `تقرير تفصيلي لربحية الفاتورة (${row.number}) وفق تكلفة الدفعات الفعلية (FIFO) والرسوم والإيرادات الإضافية`,
+      badge: row.hasPureExtraProfit
+        ? 'ربح رسوم إضافية'
+        : !row.hasAnyVerifiedCost
+        ? 'تكلفة غير محددة'
+        : row.profit >= 0
+        ? 'ربح محقق'
+        : 'خسارة',
       typeTitle: 'بيان ربحية الفاتورة',
       tableHeaders: [
         { label: 'الصنف', width: '40%', align: 'right' },
@@ -592,24 +669,8 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
           isBold: false
         };
       }),
-      summaryLines: [
-        { label: 'إجمالي قيمة الفاتورة', value: `${formatCleanNumber(row.revenue)} ${db.settings.currency}` },
-        {
-          label: 'إجمالي تكلفة البضاعة (FIFO)',
-          value: row.hasAnyVerifiedCost ? `${formatCleanNumber(row.cost)} ${db.settings.currency}` : 'غير محدد'
-        },
-        {
-          label: 'صافي ربح الفاتورة',
-          value: row.hasAnyVerifiedCost ? `${formatCleanNumber(row.profit)} ${db.settings.currency}` : 'غير محدد',
-          isTotal: true
-        },
-        {
-          label: 'نسبة الربح %',
-          value: row.hasAnyVerifiedCost ? `${row.margin.toFixed(1)}%` : '—',
-          highlight: true
-        }
-      ],
-      footerNotes: `فارق الإيرادات والتكلفة وفق دفعات الشراء الفعلية لفاتورة ${row.number}`,
+      summaryLines,
+      footerNotes: `فارق الإيرادات والتكلفة وفق دفعات الشراء الفعلية والرسوم الإضافية (ربح صافي) لفاتورة ${row.number}`,
       createdBy: row.invoice.createdBy || db.currentUser?.name
     };
   };
@@ -650,8 +711,9 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
     if (!searchQuery.trim()) {
       if (salesAdjustments.extraIncome > 0) {
         summaryLines.push({
-          label: 'رسوم شحن / إيراد إضافي (+)',
-          value: `+ ${formatCleanNumber(salesAdjustments.extraIncome)} ${db.settings.currency}`
+          label: 'رسوم نقل / إيرادات إضافية (ربح صافي +)',
+          value: `+ ${formatCleanNumber(salesAdjustments.extraIncome)} ${db.settings.currency}`,
+          highlight: true
         });
       }
       if (salesAdjustments.taxes > 0) {
@@ -732,6 +794,7 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
       'عدد الأصناف',
       'إجمالي المبيعات',
       'تكلفة البضاعة (COGS)',
+      'رسوم وإيرادات إضافية (ربح صافي)',
       'صافي الربح',
       'نسبة الربح %'
     ];
@@ -743,11 +806,13 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
       r.paymentMethod,
       r.itemsCount,
       r.revenue,
-      r.cost,
-      r.profit,
-      `${r.margin.toFixed(1)}%`
+      r.hasAnyVerifiedCost ? r.cost : 'غير محدد',
+      r.extraFees,
+      r.hasAnyVerifiedCost || r.hasPureExtraProfit ? r.profit : 'غير محدد',
+      r.hasAnyVerifiedCost ? `${r.margin.toFixed(1)}%` : r.hasPureExtraProfit ? '100% (رسوم)' : '—'
     ]);
 
+    const totalExtraFees = Number(invoiceProfitsData.reduce((s, r) => s + r.extraFees, 0).toFixed(2));
     // Bottom grand total row
     rows.push([
       'إجمالي الأرباح فقط للإجمالي',
@@ -757,6 +822,7 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
       '',
       '',
       '',
+      totalExtraFees,
       grandTotalInvoiceProfits,
       ''
     ]);
@@ -852,6 +918,22 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
       r.hasVerifiedCost ? `${r.margin.toFixed(1)}%` : '—'
     ]);
 
+    if (!searchQuery.trim() && salesAdjustments.extraIncome > 0) {
+      rows.push([
+        'رسوم وإيرادات إضافية (ربح صافي)',
+        '',
+        '',
+        'نقل / إيجارات / رسوم إضافية',
+        '',
+        '',
+        '',
+        '',
+        '',
+        salesAdjustments.extraIncome.toFixed(2),
+        '100%'
+      ]);
+    }
+
     rows.push([
       'إجمالي أرباح الحركات الموثقة',
       '',
@@ -906,6 +988,19 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
         isBold: false
       })),
       summaryLines: [
+        ...(!searchQuery.trim() && salesAdjustments.extraIncome > 0
+          ? [{
+              label: 'رسوم نقل / إيرادات إضافية (ربح صافي +)',
+              value: `+ ${formatCleanNumber(salesAdjustments.extraIncome)} ${db.settings.currency}`,
+              highlight: true
+            }]
+          : []),
+        ...(!searchQuery.trim() && salesAdjustments.discounts > 0
+          ? [{
+              label: 'خصومات الفواتير (-)',
+              value: `- ${formatCleanNumber(salesAdjustments.discounts)} ${db.settings.currency}`
+            }]
+          : []),
         {
           label: 'إجمالي أرباح حركات البيع الموثقة',
           value: `${formatCleanNumber(grandTotalTransactionProfits)} ${db.settings.currency}`,
@@ -989,6 +1084,11 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
                   ? 'عداد أرباح الأصناف المخرجة'
                   : 'عداد أرباح حركات البيع التفصيلية'}
               </span>
+              {!searchQuery.trim() && salesAdjustments.extraIncome > 0 && (
+                <span className="text-[10px] text-emerald-100 font-bold block">
+                  شامل رسوم وإيرادات إضافية (ربح صافي): +{formatMoney(salesAdjustments.extraIncome, db.settings.currency)}
+                </span>
+              )}
               {!searchQuery.trim() && (profitTab === 'items' || profitTab === 'transactions') && Math.abs(salesAdjustments.netAdjustment) >= 0.01 && (
                 <span className="text-[10px] text-emerald-100/90 block">
                   مطابق لإجمالي الفواتير (شامل خصومات/تسويات الفواتير: {formatMoney(salesAdjustments.netAdjustment, db.settings.currency)})
@@ -1210,6 +1310,11 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
                       <td className="py-1.5 px-1 border-l border-slate-200 text-right font-bold text-slate-900 break-words">
                         <div>{row.customer}</div>
                         <div className="text-[9px] text-slate-500 font-normal">{row.paymentMethod}</div>
+                        {row.extraFees > 0 && (
+                          <div className="text-[9px] font-bold text-emerald-700 leading-tight mt-0.5">
+                            +{formatCleanNumber(row.extraFees)} {row.extraFeesLabel} (ربح صافي)
+                          </div>
+                        )}
                       </td>
                       <td className="py-1.5 px-1 border-l border-slate-200 font-mono font-bold text-slate-950 break-words">
                         {formatCleanNumber(row.revenue)}
@@ -1222,6 +1327,11 @@ export const ProfitsView: React.FC<ProfitsViewProps> = ({
                           <>
                             <div className="font-black text-emerald-700">{formatCleanNumber(row.profit)}</div>
                             <div className="text-[9px] font-bold text-amber-700">{row.margin.toFixed(1)}%</div>
+                          </>
+                        ) : row.hasPureExtraProfit ? (
+                          <>
+                            <div className="font-black text-emerald-700">{formatCleanNumber(row.profit)}</div>
+                            <div className="text-[8px] font-bold text-emerald-600 leading-tight">رسوم إضافية صافية</div>
                           </>
                         ) : (
                           <span className="text-amber-700 font-bold text-[10px]">غير محدد</span>

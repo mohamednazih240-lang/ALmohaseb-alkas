@@ -95,14 +95,25 @@ export const YearEndClosingView: React.FC<YearEndClosingViewProps> = ({ db, onUp
         inv.invoiceKind !== 'quote' &&
         !journaledSourceIds.has(inv.id)
       ) {
-        const salesVal = roundMoney(Number(inv.total || 0) - Number(inv.tax || 0) - Number(inv.extraIncomeVal || 0));
+        const extraVal = roundMoney((Number(inv.extraIncomeVal) || 0) + (Number(inv.deliveryFee) || 0));
+        const salesVal = roundMoney(Math.max(0, Number(inv.total || 0) - Number(inv.tax || 0) - extraVal));
         if (!accBalances['acc_sales']) {
           accBalances['acc_sales'] = { name: 'إيراد المبيعات', code: '4101', type: 'revenue', debit: 0, credit: 0 };
         }
         if (inv.invoiceKind === 'sale_return') {
-          accBalances['acc_sales'].debit = roundMoney(accBalances['acc_sales'].debit + Math.max(0, salesVal));
+          accBalances['acc_sales'].debit = roundMoney(accBalances['acc_sales'].debit + salesVal);
         } else {
-          accBalances['acc_sales'].credit = roundMoney(accBalances['acc_sales'].credit + Math.max(0, salesVal));
+          accBalances['acc_sales'].credit = roundMoney(accBalances['acc_sales'].credit + salesVal);
+        }
+        if (extraVal > 0) {
+          if (!accBalances['acc_other_rev']) {
+            accBalances['acc_other_rev'] = { name: 'إيرادات تشغيلية وأخرى', code: '4201', type: 'revenue', debit: 0, credit: 0 };
+          }
+          if (inv.invoiceKind === 'sale_return') {
+            accBalances['acc_other_rev'].debit = roundMoney(accBalances['acc_other_rev'].debit + extraVal);
+          } else {
+            accBalances['acc_other_rev'].credit = roundMoney(accBalances['acc_other_rev'].credit + extraVal);
+          }
         }
       }
     });

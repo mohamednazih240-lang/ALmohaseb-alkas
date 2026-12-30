@@ -3731,11 +3731,15 @@ export function calculateFinancialSummary(db: AccountingDB, branchId?: string) {
       }
     });
 
+    const invExtraFees = roundMoney((Number(i.extraIncomeVal) || 0) + (Number(i.deliveryFee) || 0));
     if (hasAnyVerifiedCost) {
       const invNetAdjustment = (Number(i.total) || 0) - invLinesSum;
       const effectiveInvRev = hasUndefinedCost ? (invVerifiedRev + invNetAdjustment) : (Number(i.total) || 0);
       rawVerifiedSalesRev += effectiveInvRev;
       rawTotalCogs += invCogs;
+    } else if (invExtraFees > 0) {
+      // Extra fees/revenues (delivery, rentals, services, etc.) are 100% pure net profit even if item FIFO costs aren't recorded yet
+      rawVerifiedSalesRev += invExtraFees;
     }
   });
 
@@ -3871,7 +3875,7 @@ export function createInvoiceJournal(db: AccountingDB, invoice: Invoice, existin
     const totalCents = toCents(totalRounded);
     const rawTaxCents = Math.max(0, toCents(Number(invoice.tax) || 0));
     const taxCents = Math.min(totalCents, rawTaxCents);
-    const rawExtraCents = Math.max(0, toCents(Number(invoice.extraIncomeVal) || 0));
+    const rawExtraCents = Math.max(0, toCents((Number(invoice.extraIncomeVal) || 0) + (Number(invoice.deliveryFee) || 0)));
     const extraCents = Math.min(Math.max(0, totalCents - taxCents), rawExtraCents);
     const baseSalesCents = Math.max(0, totalCents - taxCents - extraCents);
 
@@ -3923,7 +3927,7 @@ export function createInvoiceJournal(db: AccountingDB, invoice: Invoice, existin
         accountName: revAcc.name,
         debit: 0,
         credit: fromCents(extraCents),
-        notes: `إيراد إضافي: ${invoice.extraIncomeName || 'خدمات/نقل'}`
+        notes: `إيراد إضافي: ${invoice.extraIncomeName || (Number(invoice.deliveryFee) > 0 ? 'رسوم نقل وتوصيل' : 'خدمات/نقل')}`
       });
     }
 

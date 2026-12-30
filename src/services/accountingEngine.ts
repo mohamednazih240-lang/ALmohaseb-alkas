@@ -1593,11 +1593,14 @@ export function computeShiftSalesAndProfitMetrics(
       }
     });
 
+    const invExtraFees = roundMoney((Number(inv.extraIncomeVal) || 0) + (Number(inv.deliveryFee) || 0));
     if (hasAnyVerified) {
       const invNetAdj = (Number(inv.total) || 0) - invLinesSum;
       const effRev = hasUndefined ? (invVerifiedRev + invNetAdj) : (Number(inv.total) || 0);
       rawVerifiedRev += effRev;
       rawCogs += invCogs;
+    } else if (invExtraFees > 0) {
+      rawVerifiedRev += invExtraFees;
     }
   });
 
